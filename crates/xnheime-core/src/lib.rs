@@ -6,7 +6,7 @@ mod user_entry;
 pub use builtin_dictionary::DictionaryMode;
 pub use composition::{
     CandidateAction, CandidateItem, CompositionEffect, CompositionEvent, CompositionMode,
-    CompositionSession,
+    CompositionSession, ExternalTextSource, CANDIDATES_PER_ROW,
 };
 pub use user_dictionary::{UserDictionary, UserDictionaryLoadResult};
 pub use user_entry::{

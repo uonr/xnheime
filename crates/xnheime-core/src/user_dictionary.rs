@@ -65,16 +65,7 @@ impl UserDictionary {
         }
 
         dictionary.finish();
-        let loaded_entries = dictionary
-            .before_system
-            .values()
-            .map(Vec::len)
-            .sum::<usize>()
-            + dictionary
-                .after_system
-                .values()
-                .map(Vec::len)
-                .sum::<usize>();
+        let loaded_entries = dictionary.entry_count();
         Ok((
             dictionary,
             UserDictionaryLoadResult {
@@ -83,6 +74,14 @@ impl UserDictionary {
                 loaded_files,
             },
         ))
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.before_system
+            .values()
+            .chain(self.after_system.values())
+            .map(Vec::len)
+            .sum()
     }
 
     pub(crate) fn candidates(

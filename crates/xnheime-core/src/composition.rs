@@ -13,11 +13,13 @@ use chrono::{DateTime, FixedOffset, Local};
 use code_buffer::CodeBuffer;
 use compact_str::{format_compact, CompactString};
 use punctuation::{localized_punctuation, paired_fast_symbol};
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
 const MAXIMUM_CODE_LENGTH: usize = 4;
-const CANDIDATES_PER_ROW: usize = 9;
+/// Candidates are navigated in rows of this size; frontends page by rows.
+pub const CANDIDATES_PER_ROW: usize = 9;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CandidateAction {
@@ -195,21 +197,54 @@ impl Default for CompositionState {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct DispatchContext {
+/// Text outside the composition that some translators read, such as the
+/// selection and the clipboard for reverse lookup. It is requested only when a
+/// translator needs it, so frontends can defer expensive reads like the clipboard.
+pub trait ExternalTextSource {
+    fn selected_text(&self) -> Option<String> {
+        None
+    }
+
+    fn clipboard_text(&self) -> Option<String> {
+        None
+    }
+}
+
+struct NoExternalText;
+
+impl ExternalTextSource for NoExternalText {}
+
+#[derive(Clone)]
+struct DispatchContext<'a> {
     now: DateTime<FixedOffset>,
     selected_text: Option<String>,
     clipboard_text: Option<String>,
+    external_text: &'a dyn ExternalTextSource,
     dictionary_mode: DictionaryMode,
 }
 
-impl DispatchContext {
-    fn now() -> Self {
+impl<'a> DispatchContext<'a> {
+    fn now(external_text: &'a dyn ExternalTextSource, dictionary_mode: DictionaryMode) -> Self {
         Self {
             now: Local::now().fixed_offset(),
             selected_text: None,
             clipboard_text: None,
-            dictionary_mode: DictionaryMode::Expert,
+            external_text,
+            dictionary_mode,
+        }
+    }
+
+    fn selected_text(&self) -> Option<Cow<'_, str>> {
+        match &self.selected_text {
+            Some(text) => Some(Cow::Borrowed(text)),
+            None => self.external_text.selected_text().map(Cow::Owned),
+        }
+    }
+
+    fn clipboard_text(&self) -> Option<Cow<'_, str>> {
+        match &self.clipboard_text {
+            Some(text) => Some(Cow::Borrowed(text)),
+            None => self.external_text.clipboard_text().map(Cow::Owned),
         }
     }
 }
@@ -217,7 +252,7 @@ impl DispatchContext {
 #[derive(Default)]
 pub struct CompositionSession {
     state: CompositionState,
-    user_dictionary: UserDictionary,
+    user_dictionary: Arc<UserDictionary>,
     dictionary_mode: DictionaryMode,
 }
 
@@ -273,22 +308,35 @@ impl CompositionSession {
         path: &Path,
     ) -> std::io::Result<UserDictionaryLoadResult> {
         let (dictionary, result) = UserDictionary::load_directory(path)?;
-        self.user_dictionary = dictionary;
+        self.user_dictionary = Arc::new(dictionary);
         Ok(result)
     }
 
     /// Replaces only dictionary data, preserving composition history and punctuation state.
     pub fn replace_user_dictionary(&mut self, dictionary: UserDictionary) {
+        self.user_dictionary = Arc::new(dictionary);
+    }
+
+    /// Uses a dictionary shared with other sessions, so frontends with one session
+    /// per text field load and hold the user dictionary only once.
+    pub fn set_shared_user_dictionary(&mut self, dictionary: Arc<UserDictionary>) {
         self.user_dictionary = dictionary;
     }
 
     pub fn take_user_dictionary(&mut self) -> UserDictionary {
-        std::mem::take(&mut self.user_dictionary)
+        Arc::unwrap_or_clone(std::mem::take(&mut self.user_dictionary))
     }
 
     pub fn dispatch(&mut self, event: CompositionEvent) -> Vec<CompositionEffect> {
-        let mut context = DispatchContext::now();
-        context.dictionary_mode = self.dictionary_mode;
+        self.dispatch_with_external_text_source(event, &NoExternalText)
+    }
+
+    pub fn dispatch_with_external_text_source(
+        &mut self,
+        event: CompositionEvent,
+        external_text: &dyn ExternalTextSource,
+    ) -> Vec<CompositionEffect> {
+        let context = DispatchContext::now(external_text, self.dictionary_mode);
         self.dispatch_with_context(event, &context)
     }
 
@@ -298,10 +346,9 @@ impl CompositionSession {
         selected_text: Option<String>,
         clipboard_text: Option<String>,
     ) -> Vec<CompositionEffect> {
-        let mut context = DispatchContext::now();
+        let mut context = DispatchContext::now(&NoExternalText, self.dictionary_mode);
         context.selected_text = selected_text;
         context.clipboard_text = clipboard_text;
-        context.dictionary_mode = self.dictionary_mode;
         self.dispatch_with_context(event, &context)
     }
 

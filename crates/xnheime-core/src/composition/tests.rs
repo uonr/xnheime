@@ -1,12 +1,13 @@
 use super::{
     CompositionEffect as Effect, CompositionEvent as Event, CompositionMode, CompositionSession,
-    DictionaryMode, DispatchContext, CANDIDATES_PER_ROW,
+    DictionaryMode, DispatchContext, ExternalTextSource, NoExternalText, CANDIDATES_PER_ROW,
 };
+use std::cell::Cell;
 use chrono::{FixedOffset, TimeZone};
 use compact_str::CompactString;
 use std::fs;
 
-fn fixed_time() -> DispatchContext {
+fn fixed_time() -> DispatchContext<'static> {
     let timezone = FixedOffset::east_opt(9 * 60 * 60).unwrap();
     DispatchContext {
         now: timezone
@@ -15,6 +16,7 @@ fn fixed_time() -> DispatchContext {
             .unwrap(),
         selected_text: None,
         clipboard_text: None,
+        external_text: &NoExternalText,
         dictionary_mode: DictionaryMode::Expert,
     }
 }
@@ -485,6 +487,43 @@ fn selected_text_takes_priority_over_clipboard_and_history() {
     let candidates = session.candidates();
     assert!(candidates.iter().all(|candidate| candidate.text() == "好"));
     assert!(!candidates.is_empty());
+}
+
+#[derive(Default)]
+struct CountingExternalText {
+    selected_reads: Cell<u32>,
+    clipboard_reads: Cell<u32>,
+}
+
+impl ExternalTextSource for CountingExternalText {
+    fn selected_text(&self) -> Option<String> {
+        self.selected_reads.set(self.selected_reads.get() + 1);
+        None
+    }
+
+    fn clipboard_text(&self) -> Option<String> {
+        self.clipboard_reads.set(self.clipboard_reads.get() + 1);
+        Some("好".into())
+    }
+}
+
+#[test]
+fn external_text_is_read_only_for_reverse_lookup() {
+    let mut session = CompositionSession::new();
+    let source = CountingExternalText::default();
+    for text in ["n", "i", " ", "o", "f"] {
+        session.dispatch_with_external_text_source(Event::InputText { text: text.into() }, &source);
+    }
+    assert_eq!(source.selected_reads.get(), 0);
+    assert_eq!(source.clipboard_reads.get(), 0);
+
+    session.dispatch_with_external_text_source(Event::InputText { text: "i".into() }, &source);
+    assert_eq!(source.selected_reads.get(), 1);
+    assert_eq!(source.clipboard_reads.get(), 1);
+    assert!(session
+        .candidates()
+        .iter()
+        .any(|candidate| candidate.text() == "好"));
 }
 
 #[test]

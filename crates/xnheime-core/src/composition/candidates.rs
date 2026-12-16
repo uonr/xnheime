@@ -131,7 +131,7 @@ fn candidates_for(
     }
     if input == "ofi" {
         let selected_candidates = reverse_lookup_candidates(
-            context.selected_text.as_deref(),
+            context.selected_text().as_deref(),
             user_dictionary,
             context.dictionary_mode,
         );
@@ -139,7 +139,7 @@ fn candidates_for(
             return selected_candidates;
         }
         let clipboard_candidates = reverse_lookup_candidates(
-            context.clipboard_text.as_deref(),
+            context.clipboard_text().as_deref(),
             user_dictionary,
             context.dictionary_mode,
         );
