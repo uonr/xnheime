@@ -1,8 +1,8 @@
 use gtk::prelude::*;
 use gtk::{gio, glib};
-use std::path::PathBuf;
 use xnheime_core::{
-    append_user_entry, validate_user_entry, UserEntryPlacement, UserEntryValidationError,
+    append_user_entry, validate_user_entry, UserDictionary, UserEntryPlacement,
+    UserEntryValidationError,
 };
 
 fn main() -> glib::ExitCode {
@@ -36,15 +36,6 @@ fn main() -> glib::ExitCode {
         glib::ExitCode::SUCCESS
     });
     application.run()
-}
-
-fn user_dictionary_directory() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("XDG_DATA_HOME").filter(|path| !path.is_empty()) {
-        return Some(PathBuf::from(path).join("xnheime"));
-    }
-    std::env::var_os("HOME")
-        .filter(|path| !path.is_empty())
-        .map(|path| PathBuf::from(path).join(".local/share/xnheime"))
 }
 
 fn build_window(application: &gtk::Application, initial_code: &str) {
@@ -150,7 +141,7 @@ fn build_window(application: &gtk::Application, initial_code: &str) {
                 return;
             }
         };
-        let Some(directory) = user_dictionary_directory() else {
+        let Some(directory) = UserDictionary::default_directory() else {
             error.set_text("无法确定用户数据目录：HOME 和 XDG_DATA_HOME 均未设置。");
             return;
         };

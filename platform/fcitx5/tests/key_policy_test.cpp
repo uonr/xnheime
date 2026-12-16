@@ -134,5 +134,11 @@ int main() {
         KeyActionKind::PassThrough) {
         return 18;
     }
+    if (xnheime::keyAction(SpecialKey::Backspace, "\b", plain(), true, 3).kind !=
+            KeyActionKind::DeleteBackward ||
+        xnheime::keyAction(SpecialKey::Backspace, "\b", plain(), false, 0).kind !=
+            KeyActionKind::PassThrough) {
+        return 19;
+    }
     return 0;
 }

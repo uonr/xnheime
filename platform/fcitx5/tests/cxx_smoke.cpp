@@ -16,8 +16,8 @@ public:
     mutable int clipboardReads = 0;
 };
 
-const xnheime::Effect *findCandidates(const xnheime::DispatchResult &result) {
-    for (const auto &effect : result.effects) {
+const xnheime::Effect *findCandidates(const rust::Vec<xnheime::Effect> &effects) {
+    for (const auto &effect : effects) {
         if (effect.kind == xnheime::EffectKind::ShowCandidates) {
             return &effect;
         }
@@ -32,7 +32,7 @@ int main() {
     auto session = xnheime::new_session();
     auto result = session->input_text("n", externalText);
     const auto *show = findCandidates(result);
-    if (result.mode != xnheime::CompositionMode::Converting || !show ||
+    if (session->mode() != xnheime::CompositionMode::Converting || !show ||
         show->candidates.empty() || show->candidates[0].text.empty() ||
         show->candidates.size() > xnheime::candidate_page_size()) {
         return 1;
@@ -47,8 +47,7 @@ int main() {
         return 2;
     }
     const auto &actionCandidate = show->candidates[0];
-    if (actionCandidate.kind != xnheime::CandidateKind::Action ||
-        actionCandidate.action != xnheime::CandidateAction::AddUserEntry ||
+    if (actionCandidate.action != xnheime::CandidateAction::AddUserEntry ||
         actionCandidate.label != "+") {
         return 3;
     }

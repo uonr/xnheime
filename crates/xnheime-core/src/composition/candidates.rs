@@ -1,8 +1,5 @@
 use super::code_buffer::CodeBuffer;
-use super::{
-    CandidateAction, CandidateItem, CompositionEffect, ConversionState, DispatchContext,
-    MAXIMUM_CODE_LENGTH,
-};
+use super::{CandidateAction, CandidateItem, CompositionEffect, ConversionState, DispatchContext};
 use crate::{
     lookup_candidates, lookup_candidates_matching, lookup_codes_for_character, DictionaryLayer,
     DictionaryMode, UserDictionary,
@@ -105,6 +102,10 @@ fn merge_by_weighted_rank(lists: &[(f64, Vec<CandidateItem>)]) -> Vec<CandidateI
     candidates
 }
 
+/// Codes answered by the translators below rather than by a dictionary.
+/// Every prefix of them is a valid code too.
+pub(super) const DYNAMIC_CODES: &[&str] = &[";f", "orq", "ouj", "ofi"];
+
 fn candidates_for(
     input: &str,
     last_committed_text: Option<&str>,
@@ -131,7 +132,7 @@ fn candidates_for(
     }
     if input == "ofi" {
         let selected_candidates = reverse_lookup_candidates(
-            context.selected_text().as_deref(),
+            context.external_text.selected_text().as_deref(),
             user_dictionary,
             context.dictionary_mode,
         );
@@ -139,7 +140,7 @@ fn candidates_for(
             return selected_candidates;
         }
         let clipboard_candidates = reverse_lookup_candidates(
-            context.clipboard_text().as_deref(),
+            context.external_text.clipboard_text().as_deref(),
             user_dictionary,
             context.dictionary_mode,
         );
@@ -153,66 +154,43 @@ fn candidates_for(
             clipboard_candidates
         };
     }
+    // User entries placed before the system dictionary, the system
+    // dictionary, then the remaining user entries; the first occurrence wins.
     if input.contains('`') {
-        let mut seen = HashSet::new();
-        let mut candidates = Vec::new();
-        for (code, text) in user_dictionary.pattern_candidates(input, DictionaryLayer::BeforeSystem)
-        {
-            if seen.insert(text) {
-                candidates.push(CandidateItem::Candidate {
-                    text: text.into(),
-                    code: Some(code.into()),
-                });
-            }
-        }
-        for (code, text) in lookup_candidates_matching(input, context.dictionary_mode) {
-            if seen.insert(text) {
-                candidates.push(CandidateItem::Candidate {
-                    text: CompactString::const_new(text),
-                    code: Some(CompactString::const_new(code)),
-                });
-            }
-        }
-        for (code, text) in user_dictionary.pattern_candidates(input, DictionaryLayer::AfterSystem)
-        {
-            if seen.insert(text) {
-                candidates.push(CandidateItem::Candidate {
-                    text: text.into(),
-                    code: Some(code.into()),
-                });
-            }
-        }
+        let pattern = |layer| user_dictionary.pattern_candidates(input, layer);
+        let sources = pattern(DictionaryLayer::BeforeSystem)
+            .into_iter()
+            .chain(lookup_candidates_matching(input, context.dictionary_mode))
+            .chain(pattern(DictionaryLayer::AfterSystem))
+            .map(|(code, text)| (Some(code), text));
+        let mut candidates = unique_candidates(sources);
         candidates.sort_by_key(|candidate| wildcard_candidate_category(candidate.text()));
         candidates
     } else {
-        let mut seen = HashSet::new();
-        let mut candidates = Vec::new();
-        for text in user_dictionary.candidates(input, DictionaryLayer::BeforeSystem) {
-            if seen.insert(text) {
-                candidates.push(CandidateItem::Candidate {
-                    text: text.into(),
-                    code: None,
-                });
-            }
-        }
-        for (_, text) in lookup_candidates(input, context.dictionary_mode) {
-            if seen.insert(text) {
-                candidates.push(CandidateItem::Candidate {
-                    text: CompactString::const_new(text),
-                    code: None,
-                });
-            }
-        }
-        for text in user_dictionary.candidates(input, DictionaryLayer::AfterSystem) {
-            if seen.insert(text) {
-                candidates.push(CandidateItem::Candidate {
-                    text: text.into(),
-                    code: None,
-                });
-            }
-        }
-        candidates
+        let sources = user_dictionary
+            .candidates(input, DictionaryLayer::BeforeSystem)
+            .chain(
+                lookup_candidates(input, context.dictionary_mode)
+                    .into_iter()
+                    .map(|(_, text)| text),
+            )
+            .chain(user_dictionary.candidates(input, DictionaryLayer::AfterSystem))
+            .map(|text| (None, text));
+        unique_candidates(sources)
     }
+}
+
+fn unique_candidates<'a>(
+    sources: impl Iterator<Item = (Option<&'a str>, &'a str)>,
+) -> Vec<CandidateItem> {
+    let mut seen = HashSet::new();
+    sources
+        .filter(|(_, text)| seen.insert(*text))
+        .map(|(code, text)| CandidateItem::Candidate {
+            text: text.into(),
+            code: code.map(Into::into),
+        })
+        .collect()
 }
 
 pub(super) fn reverse_lookup_candidates(
@@ -220,25 +198,25 @@ pub(super) fn reverse_lookup_candidates(
     user_dictionary: &UserDictionary,
     dictionary_mode: DictionaryMode,
 ) -> Vec<CandidateItem> {
+    let mut seen = HashSet::new();
     let mut candidates = Vec::new();
     for character in text.unwrap_or_default().chars() {
-        let mut push_candidate = |code: CompactString| {
-            let candidate = CandidateItem::Candidate {
-                text: format_compact!("{character}"),
-                code: Some(code),
-            };
-            if !candidates.contains(&candidate) {
-                candidates.push(candidate);
-            }
+        let user_codes = |layer| {
+            user_dictionary
+                .codes_for_character(character, layer)
+                .iter()
+                .map(CompactString::as_str)
         };
-        for code in user_dictionary.codes_for_character(character, DictionaryLayer::BeforeSystem) {
-            push_candidate(code.clone());
-        }
-        for code in lookup_codes_for_character(character, dictionary_mode) {
-            push_candidate(CompactString::const_new(code));
-        }
-        for code in user_dictionary.codes_for_character(character, DictionaryLayer::AfterSystem) {
-            push_candidate(code.clone());
+        let codes = user_codes(DictionaryLayer::BeforeSystem)
+            .chain(lookup_codes_for_character(character, dictionary_mode))
+            .chain(user_codes(DictionaryLayer::AfterSystem));
+        for code in codes {
+            if seen.insert((character, code)) {
+                candidates.push(CandidateItem::Candidate {
+                    text: format_compact!("{character}"),
+                    code: Some(code.into()),
+                });
+            }
         }
     }
     candidates
@@ -303,8 +281,4 @@ pub(super) fn add_entry_candidate_display_effects(code: &str) -> Vec<Composition
         selected_index: 0,
         character_index: code.encode_utf16().count() as u32,
     }]
-}
-
-pub(super) fn is_addable_code(code: &str) -> bool {
-    code.len() <= MAXIMUM_CODE_LENGTH && crate::is_flypy_code(code)
 }

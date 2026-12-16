@@ -36,19 +36,12 @@ mod ffi {
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum CandidateKind {
-        Text,
-        Action,
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum CandidateAction {
         None,
         AddUserEntry,
     }
 
     struct Candidate {
-        kind: CandidateKind,
         text: String,
         code: String,
         label: String,
@@ -70,12 +63,6 @@ mod ffi {
         selected_index: u32,
     }
 
-    struct DispatchResult {
-        effects: Vec<Effect>,
-        mode: CompositionMode,
-        candidate_count: u32,
-    }
-
     unsafe extern "C++" {
         include!("xnheime-cxx/include/external_text.h");
 
@@ -95,25 +82,32 @@ mod ffi {
         /// Candidates per page in ShowCandidates effects.
         fn candidate_page_size() -> u32;
 
+        /// The Linux user dictionary directory, or "" when it cannot be found.
+        fn user_dictionary_directory() -> String;
+        /// Changes whenever a dictionary file in `directory` changes.
+        fn user_dictionary_revision(directory: &str) -> u64;
         fn empty_user_dictionary() -> Box<SharedUserDictionary>;
         fn load_user_dictionary(directory: &str) -> Result<Box<SharedUserDictionary>>;
         fn entry_count(self: &SharedUserDictionary) -> u32;
 
         fn new_session() -> Box<Session>;
+        fn mode(self: &Session) -> CompositionMode;
+        fn candidate_count(self: &Session) -> u32;
         fn set_dictionary_mode(self: &mut Session, mode: DictionaryMode) -> Result<()>;
         fn set_user_dictionary(self: &mut Session, dictionary: &SharedUserDictionary);
         fn input_text(
             self: &mut Session,
             text: &str,
             external_text: &ExternalTextSource,
-        ) -> Result<DispatchResult>;
-        fn insert_direct(self: &mut Session, text: &str) -> Result<DispatchResult>;
-        fn enter_inline(self: &mut Session, text: &str) -> Result<DispatchResult>;
-        fn commit(self: &mut Session) -> Result<DispatchResult>;
-        fn commit_code(self: &mut Session) -> Result<DispatchResult>;
-        fn cancel(self: &mut Session, clear_marked_text: bool) -> Result<DispatchResult>;
-        fn move_candidate(self: &mut Session, offset: i32) -> Result<DispatchResult>;
-        fn select_candidate(self: &mut Session, index: u32) -> Result<DispatchResult>;
+        ) -> Result<Vec<Effect>>;
+        fn insert_direct(self: &mut Session, text: &str) -> Result<Vec<Effect>>;
+        fn enter_inline(self: &mut Session, text: &str) -> Result<Vec<Effect>>;
+        fn commit(self: &mut Session) -> Result<Vec<Effect>>;
+        fn commit_code(self: &mut Session) -> Result<Vec<Effect>>;
+        fn cancel(self: &mut Session, clear_marked_text: bool) -> Result<Vec<Effect>>;
+        fn move_candidate(self: &mut Session, offset: i32) -> Result<Vec<Effect>>;
+        fn select_candidate(self: &mut Session, index: u32) -> Result<Vec<Effect>>;
+        fn delete_backward(self: &mut Session) -> Result<Vec<Effect>>;
         /// Resets the composition without producing effects, for recovery.
         fn reset(self: &mut Session);
     }
@@ -134,6 +128,16 @@ fn guard<T>(operation: impl FnOnce() -> T) -> Result<T, String> {
 
 fn candidate_page_size() -> u32 {
     CANDIDATES_PER_ROW as u32
+}
+
+fn user_dictionary_directory() -> String {
+    CoreUserDictionary::default_directory()
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .unwrap_or_default()
+}
+
+fn user_dictionary_revision(directory: &str) -> u64 {
+    CoreUserDictionary::directory_revision(std::path::Path::new(directory))
 }
 
 pub struct SharedUserDictionary(Arc<CoreUserDictionary>);
@@ -175,6 +179,18 @@ fn new_session() -> Box<Session> {
 }
 
 impl Session {
+    fn mode(&self) -> ffi::CompositionMode {
+        match self.0.mode() {
+            CoreMode::Idle => ffi::CompositionMode::Idle,
+            CoreMode::Converting { .. } => ffi::CompositionMode::Converting,
+            CoreMode::Inline => ffi::CompositionMode::Inline,
+        }
+    }
+
+    fn candidate_count(&self) -> u32 {
+        self.0.mode().candidate_count()
+    }
+
     fn set_dictionary_mode(&mut self, mode: ffi::DictionaryMode) -> Result<(), String> {
         let mode = match mode {
             ffi::DictionaryMode::Expert => CoreDictionaryMode::Expert,
@@ -194,80 +210,70 @@ impl Session {
         &mut self,
         text: &str,
         external_text: &ffi::ExternalTextSource,
-    ) -> Result<ffi::DispatchResult, String> {
+    ) -> Result<Vec<ffi::Effect>, String> {
         guard(|| {
-            let effects = self.0.dispatch_with_external_text_source(
+            convert_effects(self.0.dispatch_with_external_text_source(
                 CoreEvent::InputText { text: text.into() },
                 &CxxExternalText(external_text),
-            );
-            self.finish_dispatch(effects)
+            ))
         })
         .inspect_err(|_| self.reset())
     }
 
-    fn insert_direct(&mut self, text: &str) -> Result<ffi::DispatchResult, String> {
+    fn insert_direct(&mut self, text: &str) -> Result<Vec<ffi::Effect>, String> {
         self.dispatch(CoreEvent::InsertDirect { text: text.into() })
     }
 
-    fn enter_inline(&mut self, text: &str) -> Result<ffi::DispatchResult, String> {
+    fn enter_inline(&mut self, text: &str) -> Result<Vec<ffi::Effect>, String> {
         self.dispatch(CoreEvent::EnterInline { text: text.into() })
     }
 
-    fn commit(&mut self) -> Result<ffi::DispatchResult, String> {
+    fn commit(&mut self) -> Result<Vec<ffi::Effect>, String> {
         self.dispatch(CoreEvent::Commit)
     }
 
-    fn commit_code(&mut self) -> Result<ffi::DispatchResult, String> {
+    fn commit_code(&mut self) -> Result<Vec<ffi::Effect>, String> {
         self.dispatch(CoreEvent::CommitCode)
     }
 
-    fn cancel(&mut self, clear_marked_text: bool) -> Result<ffi::DispatchResult, String> {
+    fn cancel(&mut self, clear_marked_text: bool) -> Result<Vec<ffi::Effect>, String> {
         self.dispatch(CoreEvent::Cancel { clear_marked_text })
     }
 
-    fn move_candidate(&mut self, offset: i32) -> Result<ffi::DispatchResult, String> {
+    fn move_candidate(&mut self, offset: i32) -> Result<Vec<ffi::Effect>, String> {
         self.dispatch(CoreEvent::MoveCandidate { offset })
     }
 
-    fn select_candidate(&mut self, index: u32) -> Result<ffi::DispatchResult, String> {
+    fn select_candidate(&mut self, index: u32) -> Result<Vec<ffi::Effect>, String> {
         self.dispatch(CoreEvent::SelectCandidate { index })
+    }
+
+    fn delete_backward(&mut self) -> Result<Vec<ffi::Effect>, String> {
+        self.dispatch(CoreEvent::DeleteBackward)
     }
 
     fn reset(&mut self) {
         // Cancel only changes the mode, so it cannot panic itself.
-        let _ = guard(|| self.0.dispatch(CoreEvent::Cancel { clear_marked_text: true }));
+        let _ = guard(|| {
+            self.0.dispatch(CoreEvent::Cancel {
+                clear_marked_text: true,
+            })
+        });
     }
 
-    fn dispatch(&mut self, event: CoreEvent) -> Result<ffi::DispatchResult, String> {
-        guard(|| {
-            let effects = self.0.dispatch(event);
-            self.finish_dispatch(effects)
-        })
-        .inspect_err(|_| self.reset())
+    fn dispatch(&mut self, event: CoreEvent) -> Result<Vec<ffi::Effect>, String> {
+        guard(|| convert_effects(self.0.dispatch(event))).inspect_err(|_| self.reset())
     }
+}
 
-    fn finish_dispatch(&self, effects: Vec<CoreEffect>) -> ffi::DispatchResult {
-        let mode = self.0.mode();
-        ffi::DispatchResult {
-            effects: effects.into_iter().map(Into::into).collect(),
-            mode: match mode {
-                CoreMode::Idle => ffi::CompositionMode::Idle,
-                CoreMode::Converting { .. } => ffi::CompositionMode::Converting,
-                CoreMode::Inline => ffi::CompositionMode::Inline,
-            },
-            candidate_count: match mode {
-                CoreMode::Converting { candidate_count } => candidate_count,
-                CoreMode::Idle | CoreMode::Inline => 0,
-            },
-        }
-    }
+fn convert_effects(effects: Vec<CoreEffect>) -> Vec<ffi::Effect> {
+    effects.into_iter().map(Into::into).collect()
 }
 
 impl From<&CoreCandidate> for ffi::Candidate {
     fn from(candidate: &CoreCandidate) -> Self {
         match candidate {
             CoreCandidate::Candidate { text, code } => Self {
-                kind: ffi::CandidateKind::Text,
                 text: text.as_str().into(),
                 code: code.as_deref().unwrap_or_default().into(),
                 label: String::new(),
@@ -278,7 +284,6 @@ impl From<&CoreCandidate> for ffi::Candidate {
                 label,
                 action: xnheime_core::CandidateAction::AddUserEntry,
             } => Self {
-                kind: ffi::CandidateKind::Action,
                 text: text.as_str().into(),
                 code: String::new(),
                 label: label.as_str().into(),
@@ -349,11 +354,15 @@ mod tests {
     #[test]
     fn dispatch_returns_only_the_selected_page() {
         let mut session = new_session();
-        session.dispatch(CoreEvent::InputText { text: "n".into() }).unwrap();
-        let result = session.dispatch(CoreEvent::InputText { text: "`".into() }).unwrap();
-        assert_eq!(result.mode, ffi::CompositionMode::Converting);
-        let show = result
-            .effects
+        session
+            .dispatch(CoreEvent::InputText { text: "n".into() })
+            .unwrap();
+        let effects = session
+            .dispatch(CoreEvent::InputText { text: "`".into() })
+            .unwrap();
+        assert_eq!(session.mode(), ffi::CompositionMode::Converting);
+        assert!(session.candidate_count() as usize > CANDIDATES_PER_ROW);
+        let show = effects
             .iter()
             .find(|effect| effect.kind == ffi::EffectKind::ShowCandidates)
             .unwrap();
@@ -362,9 +371,8 @@ mod tests {
         assert_eq!(show.candidates.len(), CANDIDATES_PER_ROW);
         assert_eq!(show.page_start, 0);
 
-        let result = session.move_candidate(CANDIDATES_PER_ROW as i32).unwrap();
-        let show = result
-            .effects
+        let effects = session.move_candidate(CANDIDATES_PER_ROW as i32).unwrap();
+        let show = effects
             .iter()
             .find(|effect| effect.kind == ffi::EffectKind::ShowCandidates)
             .unwrap();

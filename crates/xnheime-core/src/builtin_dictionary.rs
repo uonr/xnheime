@@ -16,6 +16,25 @@ impl DictionaryMode {
     }
 }
 
+/// Codes of the four-key tables, and of every user dictionary entry, have at
+/// most this many characters. Only the separate `ok` table is longer.
+pub const MAXIMUM_CODE_LENGTH: usize = 4;
+
+/// Whether `code` can be stored in a user dictionary.
+pub fn is_user_code(code: &str) -> bool {
+    code.len() <= MAXIMUM_CODE_LENGTH && is_flypy_code(code)
+}
+
+/// The entries whose code starts with the literal part of a wildcard pattern,
+/// the text before its first backtick. ENTRIES is sorted by code, so they are
+/// contiguous: narrowing first avoids scanning the whole table on every key.
+fn entries_for_pattern(pattern: &str) -> &'static [(&'static str, &'static str, u8)] {
+    let literal = &pattern[..pattern.find('`').unwrap_or(pattern.len())];
+    let start = ENTRIES.partition_point(|(code, _, _)| *code < literal);
+    let end = start + ENTRIES[start..].partition_point(|(code, _, _)| code.starts_with(literal));
+    &ENTRIES[start..end]
+}
+
 pub(crate) fn lookup_candidates(
     input: &str,
     mode: DictionaryMode,
@@ -47,7 +66,7 @@ pub(crate) fn lookup_candidates_matching(
         return Vec::new();
     }
 
-    ENTRIES
+    entries_for_pattern(input)
         .iter()
         .filter(|(code, _, minimum_mode)| {
             *minimum_mode <= mode.level()
@@ -79,9 +98,11 @@ pub(crate) fn lookup_codes_for_character(
 pub(crate) fn has_code_prefix(input: &str, mode: DictionaryMode) -> bool {
     if input.contains('`') {
         is_flypy_pattern(input)
-            && ENTRIES.iter().any(|(code, _, minimum_mode)| {
-                *minimum_mode <= mode.level() && code_matches_pattern_prefix(code, input)
-            })
+            && entries_for_pattern(input)
+                .iter()
+                .any(|(code, _, minimum_mode)| {
+                    *minimum_mode <= mode.level() && code_matches_pattern_prefix(code, input)
+                })
     } else {
         if !is_flypy_code(input) {
             return false;
@@ -111,7 +132,7 @@ fn is_flypy_pattern(input: &str) -> bool {
             .all(|byte| matches!(byte, b'a'..=b'z' | b';' | b'\'' | b'`'))
 }
 
-pub(crate) fn is_flypy_code(input: &str) -> bool {
+pub fn is_flypy_code(input: &str) -> bool {
     !input.is_empty()
         && input
             .bytes()

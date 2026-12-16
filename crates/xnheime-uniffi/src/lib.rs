@@ -1,8 +1,8 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use xnheime_core::{
     CandidateItem as CoreCandidateItem, CompositionEffect as CoreEffect,
     CompositionEvent as CoreEvent, CompositionMode as CoreMode, CompositionSession as CoreSession,
-    DictionaryMode as CoreDictionaryMode,
+    DictionaryMode as CoreDictionaryMode, ExternalTextSnapshot,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
@@ -112,6 +112,29 @@ pub struct CompositionSession {
     inner: Mutex<CoreSession>,
 }
 
+impl CompositionSession {
+    fn session(&self) -> MutexGuard<'_, CoreSession> {
+        self.inner
+            .lock()
+            .expect("composition session lock poisoned")
+    }
+
+    fn dispatch_core(
+        &self,
+        event: CompositionEvent,
+        selected_text: Option<String>,
+        clipboard_text: Option<String>,
+    ) -> (Vec<CoreEffect>, CoreMode) {
+        let mut session = self.session();
+        let external_text = ExternalTextSnapshot {
+            selected_text,
+            clipboard_text,
+        };
+        let effects = session.dispatch_with_external_text_source(event.into(), &external_text);
+        (effects, session.mode())
+    }
+}
+
 #[uniffi::export]
 impl CompositionSession {
     #[uniffi::constructor]
@@ -122,53 +145,34 @@ impl CompositionSession {
     }
 
     pub fn mode(&self) -> CompositionMode {
-        self.inner
-            .lock()
-            .expect("composition session lock poisoned")
-            .mode()
-            .into()
+        self.session().mode().into()
     }
 
     pub fn dictionary_mode(&self) -> DictionaryMode {
-        self.inner
-            .lock()
-            .expect("composition session lock poisoned")
-            .dictionary_mode()
-            .into()
+        self.session().dictionary_mode().into()
     }
 
     pub fn set_dictionary_mode(&self, mode: DictionaryMode) {
-        self.inner
-            .lock()
-            .expect("composition session lock poisoned")
-            .set_dictionary_mode(mode.into());
+        self.session().set_dictionary_mode(mode.into());
     }
 
     pub fn candidates(&self) -> Vec<CandidateItem> {
-        self.inner
-            .lock()
-            .expect("composition session lock poisoned")
-            .candidates()
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        self.session().candidates().iter().map(Into::into).collect()
     }
 
     pub fn candidate_page(&self, offset: u32, limit: u32) -> Vec<CandidateItem> {
-        self.inner
-            .lock()
-            .expect("composition session lock poisoned")
-            .candidates_range(offset as usize, limit as usize)
-            .into_iter()
+        self.session()
+            .candidates()
+            .iter()
+            .skip(offset as usize)
+            .take(limit as usize)
             .map(Into::into)
             .collect()
     }
 
     pub fn load_user_dictionary_directory(&self, path: String) -> UserDictionaryLoadResult {
         match self
-            .inner
-            .lock()
-            .expect("composition session lock poisoned")
+            .session()
             .load_user_dictionary_directory(std::path::Path::new(&path))
         {
             Ok(result) => UserDictionaryLoadResult {
@@ -194,10 +198,7 @@ impl CompositionSession {
             .lock()
             .expect("source composition session lock poisoned")
             .take_user_dictionary();
-        self.inner
-            .lock()
-            .expect("composition session lock poisoned")
-            .replace_user_dictionary(dictionary);
+        self.session().replace_user_dictionary(dictionary);
     }
 
     pub fn dispatch(
@@ -206,10 +207,8 @@ impl CompositionSession {
         selected_text: Option<String>,
         clipboard_text: Option<String>,
     ) -> Vec<CompositionEffect> {
-        self.inner
-            .lock()
-            .expect("composition session lock poisoned")
-            .dispatch_with_external_text(event.into(), selected_text, clipboard_text)
+        self.dispatch_core(event, selected_text, clipboard_text)
+            .0
             .into_iter()
             .map(Into::into)
             .collect()
@@ -222,17 +221,7 @@ impl CompositionSession {
         clipboard_text: Option<String>,
         candidate_limit: u32,
     ) -> CompositionDispatchResult {
-        let mut session = self
-            .inner
-            .lock()
-            .expect("composition session lock poisoned");
-        let effects =
-            session.dispatch_with_external_text(event.into(), selected_text, clipboard_text);
-        let mode: CompositionMode = session.mode().into();
-        let candidate_count = match mode {
-            CompositionMode::Converting { candidate_count } => candidate_count,
-            CompositionMode::Idle | CompositionMode::Inline => 0,
-        };
+        let (effects, mode) = self.dispatch_core(event, selected_text, clipboard_text);
         CompositionDispatchResult {
             effects: effects
                 .into_iter()
@@ -240,8 +229,8 @@ impl CompositionSession {
                     CompositionEffect::from_core_limited(effect, candidate_limit as usize)
                 })
                 .collect(),
-            mode,
-            candidate_count,
+            mode: mode.into(),
+            candidate_count: mode.candidate_count(),
         }
     }
 }
@@ -267,26 +256,6 @@ impl From<xnheime_core::CandidateAction> for CandidateAction {
     fn from(action: xnheime_core::CandidateAction) -> Self {
         match action {
             xnheime_core::CandidateAction::AddUserEntry => Self::AddUserEntry,
-        }
-    }
-}
-
-impl From<CoreCandidateItem> for CandidateItem {
-    fn from(candidate: CoreCandidateItem) -> Self {
-        match candidate {
-            CoreCandidateItem::Candidate { text, code } => Self::Candidate {
-                text: text.into(),
-                code: code.map(Into::into),
-            },
-            CoreCandidateItem::ActionHint {
-                text,
-                label,
-                action,
-            } => Self::ActionHint {
-                text: text.into(),
-                label: label.into(),
-                action: action.into(),
-            },
         }
     }
 }

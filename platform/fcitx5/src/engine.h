@@ -12,12 +12,9 @@
 #include <fcitx/inputmethodengine.h>
 #include <fcitx/instance.h>
 #include "clipboard_public.h"
-#include <array>
 #include <cstdint>
-#include <filesystem>
 #include <optional>
 #include <string>
-#include <utility>
 
 #include "xnheime-cxx/src/lib.rs.h"
 
@@ -35,10 +32,6 @@ FCITX_CONFIGURATION(
                                 ConfigDictionaryModeI18NAnnotation>
         dictionaryMode{this, "DictionaryMode", N_("Dictionary mode"),
                        ConfigDictionaryMode::Expert};);
-
-using DictionaryFileRevision =
-    std::optional<std::pair<std::filesystem::file_time_type, std::uintmax_t>>;
-using DictionaryRevision = std::array<DictionaryFileRevision, 3>;
 
 class XnheimeEngine final : public fcitx::InputMethodEngineV2 {
 public:
@@ -69,7 +62,7 @@ private:
     fcitx::Instance *instance_;
     XnheimeConfig config_;
     rust::Box<SharedUserDictionary> userDictionary_;
-    std::optional<DictionaryRevision> userDictionaryRevision_;
+    std::optional<std::uint64_t> userDictionaryRevision_;
     std::uint64_t userDictionaryGeneration_ = 0;
     fcitx::FactoryFor<XnheimeState> factory_;
     FCITX_ADDON_DEPENDENCY_LOADER(clipboard, instance_->addonManager());

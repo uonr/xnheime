@@ -1,22 +1,25 @@
 use super::{
     CompositionEffect as Effect, CompositionEvent as Event, CompositionMode, CompositionSession,
-    DictionaryMode, DispatchContext, ExternalTextSource, NoExternalText, CANDIDATES_PER_ROW,
+    DictionaryMode, DispatchContext, ExternalTextSnapshot, ExternalTextSource, NoExternalText,
+    CANDIDATES_PER_ROW,
 };
-use std::cell::Cell;
 use chrono::{FixedOffset, TimeZone};
 use compact_str::CompactString;
+use std::cell::Cell;
 use std::fs;
 
 fn fixed_time() -> DispatchContext<'static> {
+    with_external_text(&NoExternalText)
+}
+
+fn with_external_text(external_text: &dyn ExternalTextSource) -> DispatchContext<'_> {
     let timezone = FixedOffset::east_opt(9 * 60 * 60).unwrap();
     DispatchContext {
         now: timezone
             .with_ymd_and_hms(2026, 8, 18, 14, 3, 0)
             .single()
             .unwrap(),
-        selected_text: None,
-        clipboard_text: None,
-        external_text: &NoExternalText,
+        external_text,
         dictionary_mode: DictionaryMode::Expert,
     }
 }
@@ -64,7 +67,7 @@ fn user_dictionary_layers_surround_the_system_dictionary() {
     session.dispatch(Event::InputText { text: "i".into() });
     let candidates: Vec<_> = session
         .candidates()
-        .into_iter()
+        .iter()
         .map(|candidate| CompactString::new(candidate.text()))
         .collect();
     assert_eq!(candidates.first().map(AsRef::as_ref), Some("置顶词"));
@@ -356,7 +359,7 @@ fn row_navigation_and_number_selection_use_the_selected_row() {
     let mut session = CompositionSession::new();
     session.dispatch(Event::InputText { text: "n".into() });
     session.dispatch(Event::InputText { text: "`".into() });
-    let candidates = session.candidates();
+    let candidates = session.candidates().to_vec();
     assert!(candidates.len() > CANDIDATES_PER_ROW);
 
     session.dispatch(Event::MoveCandidate {
@@ -400,7 +403,7 @@ fn date_and_time_translators_use_the_dispatch_time_snapshot() {
     assert_eq!(
         session
             .candidates()
-            .into_iter()
+            .iter()
             .map(|candidate| CompactString::new(candidate.text()))
             .collect::<Vec<_>>(),
         ["2026年08月18日", "2026-08-18"]
@@ -418,7 +421,7 @@ fn date_and_time_translators_use_the_dispatch_time_snapshot() {
     assert_eq!(
         session
             .candidates()
-            .into_iter()
+            .iter()
             .map(|candidate| CompactString::new(candidate.text()))
             .collect::<Vec<_>>(),
         ["14:03", "1787029380"]
@@ -428,8 +431,11 @@ fn date_and_time_translators_use_the_dispatch_time_snapshot() {
 #[test]
 fn clipboard_translator_lists_codes_in_character_order() {
     let mut session = CompositionSession::new();
-    let mut context = fixed_time();
-    context.clipboard_text = Some("你好你A".into());
+    let external_text = ExternalTextSnapshot {
+        clipboard_text: Some("你好你A".into()),
+        ..Default::default()
+    };
+    let context = with_external_text(&external_text);
     for text in ["o", "f", "i"] {
         session.dispatch_with_context(Event::InputText { text: text.into() }, &context);
     }
@@ -460,8 +466,11 @@ fn clipboard_translator_falls_back_to_last_committed_candidate() {
         session.dispatch_with_context(Event::InputText { text: text.into() }, &context);
     }
 
-    let mut unsuitable_clipboard = fixed_time();
-    unsuitable_clipboard.clipboard_text = Some("ASCII 123".into());
+    let ascii_clipboard = ExternalTextSnapshot {
+        clipboard_text: Some("ASCII 123".into()),
+        ..Default::default()
+    };
+    let unsuitable_clipboard = with_external_text(&ascii_clipboard);
     for text in ["o", "f", "i"] {
         session.dispatch_with_context(
             Event::InputText { text: text.into() },
@@ -478,15 +487,34 @@ fn clipboard_translator_falls_back_to_last_committed_candidate() {
 #[test]
 fn selected_text_takes_priority_over_clipboard_and_history() {
     let mut session = CompositionSession::new();
-    let mut context = fixed_time();
-    context.selected_text = Some("好".into());
-    context.clipboard_text = Some("你".into());
+    let external_text = ExternalTextSnapshot {
+        selected_text: Some("好".into()),
+        clipboard_text: Some("你".into()),
+    };
+    let context = with_external_text(&external_text);
     for text in ["o", "f", "i"] {
         session.dispatch_with_context(Event::InputText { text: text.into() }, &context);
     }
     let candidates = session.candidates();
     assert!(candidates.iter().all(|candidate| candidate.text() == "好"));
     assert!(!candidates.is_empty());
+}
+
+#[test]
+fn delete_backward_event_matches_backspace_text() {
+    let mut by_event = CompositionSession::new();
+    let mut by_text = CompositionSession::new();
+    for text in ["n", "i"] {
+        by_event.dispatch(Event::InputText { text: text.into() });
+        by_text.dispatch(Event::InputText { text: text.into() });
+    }
+    assert_eq!(
+        by_event.dispatch(Event::DeleteBackward),
+        by_text.dispatch(Event::InputText {
+            text: "\u{7f}".into()
+        })
+    );
+    assert_eq!(by_event.mode(), by_text.mode());
 }
 
 #[derive(Default)]

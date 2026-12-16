@@ -1,11 +1,16 @@
 use compact_str::CompactString;
 use std::cmp::Ordering;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::Path;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+
+/// The user dictionary file that entries added from an input method go to.
+pub(crate) const EDITABLE_FILE: &str = "xnhe.txt";
 
 const USER_DICTIONARY_FILES: &[(&str, SourcePolicy)] = &[
-    ("xnhe.txt", SourcePolicy::InlineMarker),
+    (EDITABLE_FILE, SourcePolicy::InlineMarker),
     ("flypy_top.txt", SourcePolicy::BeforeSystem),
     ("flypy_user.txt", SourcePolicy::AfterSystem),
 ];
@@ -47,6 +52,30 @@ pub struct UserDictionary {
 }
 
 impl UserDictionary {
+    /// `$XDG_DATA_HOME/xnheime`, falling back to `~/.local/share/xnheime`, as
+    /// used on Linux. Apple platforms keep the dictionary in their own containers.
+    pub fn default_directory() -> Option<PathBuf> {
+        let nonempty = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+        nonempty("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| nonempty("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+            .map(|data| data.join("xnheime"))
+    }
+
+    /// Identifies the current contents of the dictionary files in `path` by
+    /// their modification times and sizes, so a frontend can reload only after
+    /// one of them changed. The value is meaningful only within one process.
+    pub fn directory_revision(path: &Path) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        for (name, _) in USER_DICTIONARY_FILES {
+            let metadata = fs::metadata(path.join(name)).ok();
+            metadata
+                .map(|metadata| (metadata.modified().ok(), metadata.len()))
+                .hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     pub fn load_directory(path: &Path) -> std::io::Result<(Self, UserDictionaryLoadResult)> {
         let mut dictionary = Self::default();
         let mut loaded_files = Vec::new();
@@ -156,7 +185,7 @@ impl UserDictionary {
                 continue;
             };
             let code = code.trim();
-            if text.is_empty() || code.len() > 4 || !super::is_flypy_code(code) {
+            if text.is_empty() || !super::is_user_code(code) {
                 ignored += 1;
                 continue;
             }
@@ -212,7 +241,7 @@ fn split_top_marker(line: &str) -> (&str, bool) {
     }
 }
 
-fn parse_weight(value: &str) -> Option<f64> {
+pub(crate) fn parse_weight(value: &str) -> Option<f64> {
     value.trim().trim_end_matches('%').parse().ok()
 }
 

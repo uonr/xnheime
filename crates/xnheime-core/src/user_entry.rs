@@ -2,6 +2,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::user_dictionary::{parse_weight, EDITABLE_FILE};
+
 const USER_DICTIONARY_TEMPLATE: &str = "# Xnheime user dictionary (UTF-8)\n\
 # 词条<Tab>编码\n\
 # 在行尾添加 # top 可将该词条排在系统词库之前：\n\
@@ -36,12 +38,7 @@ pub fn validate_user_entry(
     weight: &str,
 ) -> Result<UserEntry, UserEntryValidationError> {
     let code = code.trim();
-    if code.is_empty()
-        || code.len() > 4
-        || !code
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || matches!(byte, b';' | b'\''))
-    {
+    if !crate::is_user_code(code) {
         return Err(UserEntryValidationError::InvalidCode);
     }
 
@@ -53,7 +50,7 @@ pub fn validate_user_entry(
     let weight = weight.trim();
     if placement == UserEntryPlacement::AfterSystem
         && !weight.is_empty()
-        && weight.trim_end_matches('%').parse::<f64>().is_err()
+        && parse_weight(weight).is_none()
     {
         return Err(UserEntryValidationError::InvalidWeight);
     }
@@ -69,7 +66,7 @@ pub fn validate_user_entry(
 
 pub fn append_user_entry(directory: &Path, entry: &UserEntry) -> std::io::Result<PathBuf> {
     fs::create_dir_all(directory)?;
-    let path = directory.join("xnhe.txt");
+    let path = directory.join(EDITABLE_FILE);
     let mut file = OpenOptions::new()
         .create(true)
         .read(true)

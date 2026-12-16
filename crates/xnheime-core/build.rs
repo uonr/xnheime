@@ -163,16 +163,15 @@ fn parse_text_dictionary(
             continue;
         };
         if !word.is_empty() && is_flypy_code(code) {
-            let candidates = entries.entry(code.to_owned()).or_default();
-            if !candidates.iter().any(|candidate| candidate.word == word) {
-                candidates.push(DictionaryCandidate {
-                    word: word.to_owned(),
-                    dictionary_index,
-                    source_index,
-                    weight: fields.next().and_then(parse_weight),
-                    minimum_mode,
-                });
-            }
+            push_candidate(
+                entries,
+                code,
+                word,
+                dictionary_index,
+                source_index,
+                fields.next().and_then(parse_weight),
+                minimum_mode,
+            );
         }
     }
 }

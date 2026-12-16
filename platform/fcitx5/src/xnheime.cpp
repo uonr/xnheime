@@ -17,9 +17,7 @@
 #include <fcitx/surroundingtext.h>
 #include <fcitx/text.h>
 #include <fcitx/userinterface.h>
-#include <array>
 #include <cstdint>
-#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <memory>
@@ -31,41 +29,6 @@ namespace xnheime {
 namespace {
 
 FCITX_DEFINE_LOG_CATEGORY(xnheime_log, "xnheime");
-
-// Kept in step with USER_DICTIONARY_FILES in xnheime-core.
-constexpr std::array<const char *, 3> userDictionaryFiles = {
-    "xnhe.txt", "flypy_top.txt", "flypy_user.txt"};
-
-std::filesystem::path userDictionaryDirectory() {
-    if (const char *data = std::getenv("XDG_DATA_HOME"); data && *data) {
-        return std::filesystem::path(data) / "xnheime";
-    }
-    if (const char *home = std::getenv("HOME"); home && *home) {
-        return std::filesystem::path(home) / ".local" / "share" / "xnheime";
-    }
-    return {};
-}
-
-DictionaryRevision dictionaryRevision(const std::filesystem::path &directory) {
-    DictionaryRevision revision;
-    if (directory.empty()) {
-        return revision;
-    }
-    for (size_t index = 0; index < userDictionaryFiles.size(); ++index) {
-        const auto path = directory / userDictionaryFiles[index];
-        std::error_code timeError;
-        const auto writeTime = std::filesystem::last_write_time(path, timeError);
-        if (timeError) {
-            continue;
-        }
-        std::error_code sizeError;
-        const auto size = std::filesystem::file_size(path, sizeError);
-        if (!sizeError) {
-            revision[index] = std::make_pair(writeTime, size);
-        }
-    }
-    return revision;
-}
 
 std::filesystem::path dictionaryEditorPath() {
     return XNHEIME_DICTIONARY_EDITOR_COMMAND;
@@ -210,8 +173,8 @@ public:
         syncUserDictionary();
     }
 
-    bool composing() const { return mode_ != CompositionMode::Idle; }
-    uint32_t candidateCount() const { return candidateCount_; }
+    bool composing() const { return session_->mode() != CompositionMode::Idle; }
+    uint32_t candidateCount() const { return session_->candidate_count(); }
 
     // Returns false when the engine failed and the key should reach the
     // application unchanged.
@@ -222,6 +185,8 @@ public:
             return true;
         case KeyActionKind::InputText:
             return inputText(action.text);
+        case KeyActionKind::DeleteBackward:
+            return dispatch([&] { return session_->delete_backward(); });
         case KeyActionKind::InsertDirect:
             return dispatch([&] { return session_->insert_direct(action.text); });
         case KeyActionKind::EnterInline:
@@ -290,7 +255,7 @@ public:
 
 private:
     bool inputText(const std::string &text) {
-        if (mode_ == CompositionMode::Idle) {
+        if (!composing()) {
             beginComposition();
         }
         const ContextExternalText externalText(engine_, inputContext_,
@@ -332,7 +297,7 @@ private:
     template <typename Operation>
     bool dispatch(Operation &&operation) {
         try {
-            applyResult(operation());
+            applyEffects(operation());
             return true;
         } catch (const std::exception &error) {
             FCITX_LOGC(xnheime_log, Error) << error.what();
@@ -344,21 +309,17 @@ private:
         return false;
     }
 
-    void applyResult(const DispatchResult &result) {
-        mode_ = result.mode;
-        candidateCount_ = result.candidate_count;
-        for (const auto &effect : result.effects) {
+    void applyEffects(const rust::Vec<Effect> &effects) {
+        for (const auto &effect : effects) {
             apply(effect);
         }
-        if (mode_ == CompositionMode::Idle) {
+        if (!composing()) {
             selectedText_.reset();
         }
         updateUI();
     }
 
     void resetComposition() {
-        mode_ = CompositionMode::Idle;
-        candidateCount_ = 0;
         preedit_.clear();
         auxiliary_.clear();
         selectedText_.reset();
@@ -471,8 +432,6 @@ private:
     fcitx::InputContext *inputContext_;
     rust::Box<Session> session_;
     ConfigDictionaryMode dictionaryMode_;
-    CompositionMode mode_ = CompositionMode::Idle;
-    uint32_t candidateCount_ = 0;
     std::string preedit_;
     std::string auxiliary_;
     std::optional<std::string> selectedText_;
@@ -518,19 +477,19 @@ XnheimeEngine::clipboardText(const fcitx::InputContext *inputContext) {
 }
 
 void XnheimeEngine::refreshUserDictionary() {
-    const auto directory = userDictionaryDirectory();
-    const auto revision = dictionaryRevision(directory);
+    const auto directory = static_cast<std::string>(user_dictionary_directory());
+    if (directory.empty()) {
+        return;
+    }
+    const auto revision = user_dictionary_revision(directory);
     if (userDictionaryRevision_ == revision) {
         return;
     }
     // Record the revision even when loading fails, so a broken file is not
     // reparsed on every composition until it changes again.
     userDictionaryRevision_ = revision;
-    if (directory.empty()) {
-        return;
-    }
     try {
-        userDictionary_ = load_user_dictionary(directory.string());
+        userDictionary_ = load_user_dictionary(directory);
         ++userDictionaryGeneration_;
         FCITX_LOGC(xnheime_log, Info)
             << "Loaded " << userDictionary_->entry_count()

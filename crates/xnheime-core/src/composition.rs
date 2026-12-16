@@ -4,20 +4,21 @@ mod punctuation;
 #[cfg(test)]
 mod tests;
 
-use crate::{has_code_prefix, DictionaryMode, UserDictionary, UserDictionaryLoadResult};
+use crate::{
+    has_code_prefix, is_user_code, DictionaryMode, UserDictionary, UserDictionaryLoadResult,
+    MAXIMUM_CODE_LENGTH,
+};
 use candidates::{
     candidate_display_effects, candidates_for_buffer, inline_candidate_display_effects,
-    is_addable_code,
+    DYNAMIC_CODES,
 };
 use chrono::{DateTime, FixedOffset, Local};
 use code_buffer::CodeBuffer;
 use compact_str::{format_compact, CompactString};
 use punctuation::{localized_punctuation, paired_fast_symbol};
-use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
-const MAXIMUM_CODE_LENGTH: usize = 4;
 /// Candidates are navigated in rows of this size; frontends page by rows.
 pub const CANDIDATES_PER_ROW: usize = 9;
 
@@ -52,13 +53,6 @@ impl CandidateItem {
             Self::ActionHint { .. } => None,
         }
     }
-
-    pub fn selection_label(&self) -> Option<&str> {
-        match self {
-            Self::ActionHint { label, .. } => Some(label),
-            Self::Candidate { .. } => None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -83,6 +77,9 @@ pub enum CompositionEvent {
     SelectCandidate {
         index: u32,
     },
+    /// Removes the last code character, like Backspace. Frontends may also
+    /// send "\u{7f}" or "\u{8}" as `InputText`.
+    DeleteBackward,
     InputMergedKey {
         letters: String,
     },
@@ -121,6 +118,15 @@ pub enum CompositionMode {
     Idle,
     Converting { candidate_count: u32 },
     Inline,
+}
+
+impl CompositionMode {
+    pub fn candidate_count(self) -> u32 {
+        match self {
+            Self::Converting { candidate_count } => candidate_count,
+            Self::Idle | Self::Inline => 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -167,7 +173,18 @@ struct InlineState {
 
 impl InlineState {
     fn can_add_entry(&self) -> bool {
-        self.kind == InlineKind::UnmatchedCode && is_addable_code(&self.buffer)
+        self.kind == InlineKind::UnmatchedCode && is_user_code(&self.buffer)
+    }
+
+    fn display_effects(&self) -> Vec<CompositionEffect> {
+        let mut effects = vec![CompositionEffect::SetMarkedText {
+            text: self.buffer.clone(),
+        }];
+        effects.extend(inline_candidate_display_effects(
+            &self.buffer,
+            self.can_add_entry(),
+        ));
+        effects
     }
 }
 
@@ -214,39 +231,27 @@ struct NoExternalText;
 
 impl ExternalTextSource for NoExternalText {}
 
-#[derive(Clone)]
-struct DispatchContext<'a> {
-    now: DateTime<FixedOffset>,
-    selected_text: Option<String>,
-    clipboard_text: Option<String>,
-    external_text: &'a dyn ExternalTextSource,
-    dictionary_mode: DictionaryMode,
+/// External text read up front, for frontends that cannot be called back.
+#[derive(Clone, Debug, Default)]
+pub struct ExternalTextSnapshot {
+    pub selected_text: Option<String>,
+    pub clipboard_text: Option<String>,
 }
 
-impl<'a> DispatchContext<'a> {
-    fn now(external_text: &'a dyn ExternalTextSource, dictionary_mode: DictionaryMode) -> Self {
-        Self {
-            now: Local::now().fixed_offset(),
-            selected_text: None,
-            clipboard_text: None,
-            external_text,
-            dictionary_mode,
-        }
+impl ExternalTextSource for ExternalTextSnapshot {
+    fn selected_text(&self) -> Option<String> {
+        self.selected_text.clone()
     }
 
-    fn selected_text(&self) -> Option<Cow<'_, str>> {
-        match &self.selected_text {
-            Some(text) => Some(Cow::Borrowed(text)),
-            None => self.external_text.selected_text().map(Cow::Owned),
-        }
+    fn clipboard_text(&self) -> Option<String> {
+        self.clipboard_text.clone()
     }
+}
 
-    fn clipboard_text(&self) -> Option<Cow<'_, str>> {
-        match &self.clipboard_text {
-            Some(text) => Some(Cow::Borrowed(text)),
-            None => self.external_text.clipboard_text().map(Cow::Owned),
-        }
-    }
+struct DispatchContext<'a> {
+    now: DateTime<FixedOffset>,
+    external_text: &'a dyn ExternalTextSource,
+    dictionary_mode: DictionaryMode,
 }
 
 #[derive(Default)]
@@ -283,23 +288,10 @@ impl CompositionSession {
         self.state.mode = Mode::Idle;
     }
 
-    pub fn candidates(&self) -> Vec<CandidateItem> {
+    pub fn candidates(&self) -> &[CandidateItem] {
         match &self.state.mode {
-            Mode::Converting(conversion) => conversion.candidates.to_vec(),
-            Mode::Idle | Mode::Inline(_) => Vec::new(),
-        }
-    }
-
-    pub fn candidates_range(&self, offset: usize, limit: usize) -> Vec<CandidateItem> {
-        match &self.state.mode {
-            Mode::Converting(conversion) => conversion
-                .candidates
-                .iter()
-                .skip(offset)
-                .take(limit)
-                .cloned()
-                .collect(),
-            Mode::Idle | Mode::Inline(_) => Vec::new(),
+            Mode::Converting(conversion) => &conversion.candidates,
+            Mode::Idle | Mode::Inline(_) => &[],
         }
     }
 
@@ -336,19 +328,11 @@ impl CompositionSession {
         event: CompositionEvent,
         external_text: &dyn ExternalTextSource,
     ) -> Vec<CompositionEffect> {
-        let context = DispatchContext::now(external_text, self.dictionary_mode);
-        self.dispatch_with_context(event, &context)
-    }
-
-    pub fn dispatch_with_external_text(
-        &mut self,
-        event: CompositionEvent,
-        selected_text: Option<String>,
-        clipboard_text: Option<String>,
-    ) -> Vec<CompositionEffect> {
-        let mut context = DispatchContext::now(&NoExternalText, self.dictionary_mode);
-        context.selected_text = selected_text;
-        context.clipboard_text = clipboard_text;
+        let context = DispatchContext {
+            now: Local::now().fixed_offset(),
+            external_text,
+            dictionary_mode: self.dictionary_mode,
+        };
         self.dispatch_with_context(event, &context)
     }
 
@@ -373,9 +357,7 @@ fn reduce(
     match event {
         CompositionEvent::InputText { text } => input_text(state, text, context, user_dictionary),
         CompositionEvent::InsertDirect { text } => {
-            let (state, mut effects) = commit(state, CommitKind::Code);
-            effects.push(CompositionEffect::InsertText { text: text.into() });
-            (state, effects)
+            commit_then_insert(state, CommitKind::Code, text)
         }
         CompositionEvent::EnterInline { text } => enter_inline_mode(state, text),
         CompositionEvent::Commit => commit(state, CommitKind::Candidate),
@@ -393,6 +375,7 @@ fn reduce(
         }
         CompositionEvent::MoveCandidate { offset } => move_candidate(state, offset),
         CompositionEvent::SelectCandidate { index } => select_candidate(state, index as usize),
+        CompositionEvent::DeleteBackward => delete_backward(state, context, user_dictionary),
         CompositionEvent::InputMergedKey { letters } => {
             input_merged_key(state, letters, None, context, user_dictionary)
         }
@@ -415,21 +398,23 @@ fn input_text(
     context: &DispatchContext,
     user_dictionary: &UserDictionary,
 ) -> (CompositionState, Vec<CompositionEffect>) {
-    if text.chars().count() != 1 {
-        let (state, mut effects) = commit(state, CommitKind::Candidate);
-        effects.push(CompositionEffect::InsertText { text: text.into() });
-        return (state, effects);
+    let mut characters = text.chars();
+    match (characters.next(), characters.next()) {
+        (Some('\u{7f}' | '\u{8}'), None) => delete_backward(state, context, user_dictionary),
+        (Some(character), None) if character.is_ascii() && !character.is_ascii_control() => {
+            input_ascii(state, text, context, user_dictionary)
+        }
+        _ => commit_then_insert(state, CommitKind::Candidate, text),
     }
+}
 
-    let character = text.chars().next().expect("single-character input");
-    if character == '\u{7f}' || character == '\u{8}' {
-        return delete_backward(state, context, user_dictionary);
-    }
-    if character.is_ascii() && !character.is_ascii_control() {
-        return input_ascii(state, text, context, user_dictionary);
-    }
-
-    let (state, mut effects) = commit(state, CommitKind::Candidate);
+/// Finishes the composition, then inserts `text` after it.
+fn commit_then_insert(
+    state: CompositionState,
+    kind: CommitKind,
+    text: impl Into<CompactString>,
+) -> (CompositionState, Vec<CompositionEffect>) {
+    let (state, mut effects) = commit(state, kind);
     effects.push(CompositionEffect::InsertText { text: text.into() });
     (state, effects)
 }
@@ -446,12 +431,7 @@ fn input_ascii(
             return (state, vec![CompositionEffect::ShowAddEntryDialog { code }]);
         }
         inline.buffer.push_str(&text);
-        let value = inline.buffer.clone();
-        let can_add_entry = inline.can_add_entry();
-        let mut effects = vec![CompositionEffect::SetMarkedText {
-            text: value.clone(),
-        }];
-        effects.extend(inline_candidate_display_effects(&value, can_add_entry));
+        let effects = inline.display_effects();
         return (state, effects);
     }
 
@@ -494,9 +474,7 @@ fn input_ascii(
     }
 
     if let Some(punctuation) = localized_punctuation(&mut state, &text) {
-        let (state, mut effects) = commit(state, CommitKind::Candidate);
-        effects.push(CompositionEffect::InsertText { text: punctuation });
-        return (state, effects);
+        return commit_then_insert(state, CommitKind::Candidate, punctuation);
     }
 
     if text == "`" && !has_conversion {
@@ -506,21 +484,22 @@ fn input_ascii(
         );
     }
 
-    let character = text.as_bytes()[0];
-    if !is_code_character(character) {
-        let (state, mut effects) = commit(state, CommitKind::Candidate);
-        effects.push(CompositionEffect::InsertText { text: text.into() });
-        return (state, effects);
+    if !is_code_character(text.as_bytes()[0]) {
+        return commit_then_insert(state, CommitKind::Candidate, text);
     }
 
     extend_code(
         state,
         &text.to_ascii_lowercase(),
         &text,
+        DEFAULT_PRIMARY_WEIGHT,
         context,
         user_dictionary,
     )
 }
+
+/// The weight of a merged key's first letter when the frontend gives none.
+const DEFAULT_PRIMARY_WEIGHT: u16 = 500;
 
 fn input_merged_key(
     state: CompositionState,
@@ -537,11 +516,11 @@ fn input_merged_key(
     if !merged || matches!(state.mode, Mode::Inline(_)) {
         return input_text(state, first.to_string(), context, user_dictionary);
     }
-    extend_code_weighted(
+    extend_code(
         state,
         &letters,
         &first.to_string(),
-        primary_weight.unwrap_or(500),
+        primary_weight.unwrap_or(DEFAULT_PRIMARY_WEIGHT),
         context,
         user_dictionary,
     )
@@ -549,16 +528,6 @@ fn input_merged_key(
 
 /// Appends one keystroke, which is one letter or a merged key's two letters.
 fn extend_code(
-    state: CompositionState,
-    letters: &str,
-    fallback_text: &str,
-    context: &DispatchContext,
-    user_dictionary: &UserDictionary,
-) -> (CompositionState, Vec<CompositionEffect>) {
-    extend_code_weighted(state, letters, fallback_text, 500, context, user_dictionary)
-}
-
-fn extend_code_weighted(
     state: CompositionState,
     letters: &str,
     fallback_text: &str,
@@ -578,7 +547,7 @@ fn extend_code_weighted(
         conversion.code.len() == MAXIMUM_CODE_LENGTH && !conversion.candidates.is_empty()
     }) {
         let (state, mut effects) = commit(state, CommitKind::Candidate);
-        let (state, following_effects) = extend_code_weighted(
+        let (state, following_effects) = extend_code(
             state,
             letters,
             fallback_text,
@@ -630,16 +599,7 @@ fn delete_backward(
     if is_valid_code_prefix(&buffer, user_dictionary, context.dictionary_mode) {
         begin_conversion(state, buffer, context, user_dictionary)
     } else {
-        let text = CompactString::new(buffer.primary());
-        let inline = InlineState {
-            buffer: text.clone(),
-            kind: InlineKind::UnmatchedCode,
-        };
-        let can_add_entry = inline.can_add_entry();
-        state.mode = Mode::Inline(inline);
-        let mut effects = vec![CompositionEffect::SetMarkedText { text: text.clone() }];
-        effects.extend(inline_candidate_display_effects(&text, can_add_entry));
-        (state, effects)
+        enter_inline(state, buffer.primary(), "", InlineKind::UnmatchedCode)
     }
 }
 
@@ -694,17 +654,12 @@ fn enter_inline(
     text: &str,
     kind: InlineKind,
 ) -> (CompositionState, Vec<CompositionEffect>) {
-    let value = format_compact!("{buffer}{text}");
     let inline = InlineState {
-        buffer: value.clone(),
+        buffer: format_compact!("{buffer}{text}"),
         kind,
     };
-    let can_add_entry = inline.can_add_entry();
+    let effects = inline.display_effects();
     state.mode = Mode::Inline(inline);
-    let mut effects = vec![CompositionEffect::SetMarkedText {
-        text: value.clone(),
-    }];
-    effects.extend(inline_candidate_display_effects(&value, can_add_entry));
     (state, effects)
 }
 
@@ -712,40 +667,37 @@ fn commit(
     mut state: CompositionState,
     kind: CommitKind,
 ) -> (CompositionState, Vec<CompositionEffect>) {
-    let (text, committed_candidate, pairing) = match &state.mode {
+    let insertion = match std::mem::replace(&mut state.mode, Mode::Idle) {
         Mode::Idle => return (state, Vec::new()),
-        Mode::Inline(inline) => (inline.buffer.clone(), None, None),
+        Mode::Inline(inline) => CompositionEffect::InsertText {
+            text: inline.buffer,
+        },
         Mode::Converting(conversion) => {
-            if kind == CommitKind::Code {
-                (conversion.display_code(), None, None)
-            } else {
-                let candidate = conversion
-                    .candidates
-                    .get(conversion.selected_index)
-                    .map(|candidate| CompactString::new(candidate.text()));
-                let text = candidate
-                    .clone()
-                    .unwrap_or_else(|| conversion.display_code());
-                if let Some(after) = paired_fast_symbol(conversion.code.primary(), &text) {
-                    (format_compact!("{text}{after}"), Some(text), Some(after))
-                } else {
-                    (text, candidate, None)
+            let candidate = conversion
+                .candidates
+                .get(conversion.selected_index)
+                .filter(|_| kind == CommitKind::Candidate);
+            match candidate {
+                None => CompositionEffect::InsertText {
+                    text: conversion.display_code(),
+                },
+                Some(candidate) => {
+                    let text = CompactString::new(candidate.text());
+                    let after = paired_fast_symbol(conversion.code.primary(), &text);
+                    state.last_committed_text = Some(match after {
+                        Some(after) => format_compact!("{text}{after}"),
+                        None => text.clone(),
+                    });
+                    match after {
+                        Some(after) => CompositionEffect::InsertPairedText {
+                            before: text,
+                            after: after.into(),
+                        },
+                        None => CompositionEffect::InsertText { text },
+                    }
                 }
             }
         }
-    };
-    if committed_candidate.is_some() {
-        state.last_committed_text = Some(text.clone());
-    }
-    state.mode = Mode::Idle;
-    let insertion = if let Some(after) = pairing {
-        let before = CompactString::new(text.strip_suffix(after).unwrap_or(&text));
-        CompositionEffect::InsertPairedText {
-            before,
-            after: after.into(),
-        }
-    } else {
-        CompositionEffect::InsertText { text }
     };
     (state, vec![insertion, CompositionEffect::HideCandidates])
 }
@@ -754,14 +706,11 @@ fn move_candidate(
     mut state: CompositionState,
     offset: i32,
 ) -> (CompositionState, Vec<CompositionEffect>) {
-    let previous_mode = std::mem::replace(&mut state.mode, Mode::Idle);
-    let Mode::Converting(mut conversion) = previous_mode else {
-        state.mode = previous_mode;
+    let Mode::Converting(conversion) = &mut state.mode else {
         return (state, Vec::new());
     };
     let count = conversion.candidates.len();
     if count <= 1 {
-        state.mode = Mode::Converting(conversion);
         return (state, Vec::new());
     }
     conversion.selected_index = if offset.unsigned_abs() as usize == CANDIDATES_PER_ROW {
@@ -779,8 +728,7 @@ fn move_candidate(
             text: conversion.display_code(),
         });
     }
-    effects.extend(candidate_display_effects(&conversion));
-    state.mode = Mode::Converting(conversion);
+    effects.extend(candidate_display_effects(conversion));
     (state, effects)
 }
 
@@ -838,9 +786,9 @@ fn is_valid_concrete_prefix(
 ) -> bool {
     has_code_prefix(code, dictionary_mode)
         || user_dictionary.has_prefix(code)
-        || [";", ";f", "o", "of", "ofi", "or", "orq", "ou", "ouj"]
+        || DYNAMIC_CODES
             .iter()
-            .any(|special| special.starts_with(code))
+            .any(|dynamic| dynamic.starts_with(code))
 }
 
 fn is_code_character(character: u8) -> bool {

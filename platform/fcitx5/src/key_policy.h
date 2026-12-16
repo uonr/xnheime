@@ -25,6 +25,7 @@ enum class SpecialKey {
 enum class KeyActionKind {
     PassThrough,
     InputText,
+    DeleteBackward,
     InsertDirect,
     EnterInline,
     Commit,
@@ -103,8 +104,8 @@ inline KeyAction keyAction(SpecialKey key, std::string text,
         return {composing ? KeyActionKind::Cancel
                           : KeyActionKind::PassThrough};
     case SpecialKey::Backspace:
-        return composing ? KeyAction{KeyActionKind::InputText, "\x7f"}
-                         : KeyAction{};
+        return {composing ? KeyActionKind::DeleteBackward
+                          : KeyActionKind::PassThrough};
     case SpecialKey::Left:
     case SpecialKey::Right:
     case SpecialKey::Up:
