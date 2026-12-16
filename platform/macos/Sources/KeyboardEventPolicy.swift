@@ -116,7 +116,9 @@ enum KeyboardEventPolicy {
         composition: KeyboardCompositionState
     ) -> KeyboardInputAction {
         guard shouldHandleTextInput(modifiers: modifiers) else {
-            return .passThrough
+            // Finish the composition first, so the shortcut acts on the text
+            // the user sees instead of leaving stale marked text behind.
+            return composition.hasComposition ? .commitAndPassThrough : .passThrough
         }
 
         switch key {

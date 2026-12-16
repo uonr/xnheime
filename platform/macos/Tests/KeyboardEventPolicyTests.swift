@@ -14,6 +14,11 @@ private enum KeyboardEventPolicyTests {
 
         precondition(action(key: .text, characters: "c", modifiers: .command) == .passThrough)
         precondition(action(key: .text, characters: "v", modifiers: .command) == .passThrough)
+        precondition(
+            action(key: .text, characters: "s", modifiers: .command, composition: .converting(candidateCount: 3))
+                == .commitAndPassThrough
+        )
+        precondition(action(key: .returnKey, modifiers: .control, composition: .inline) == .commitAndPassThrough)
         precondition(action(key: .returnKey, composition: .inline) == .commit)
         precondition(action(key: .keypadEnter, composition: .converting(candidateCount: 1)) == .commitCode)
         precondition(action(key: .returnKey) == .passThrough)
