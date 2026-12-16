@@ -101,7 +101,7 @@
         '';
       in
       {
-        packages = pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+        packages = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           default = fcitx5Xnheime;
           fcitx5-xnheime = fcitx5Xnheime;
         };
@@ -114,7 +114,7 @@
             pkg-config
             python3
             rustToolchain
-          ] ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
+          ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             fcitx5
             (lib.getDev fcitx5)
             gtk4
@@ -128,7 +128,7 @@
           '';
         };
 
-        apps = pkgs.lib.optionalAttrs pkgs.stdenv.isDarwin {
+        apps = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
           macos-build = {
             type = "app";
             program = "${macosBuild}";
