@@ -1,0 +1,19 @@
+Flypy (小鹤音形) 10.26.1, from the official Rime distribution.
+
+flypy.table.bin is byte-identical to assets/flypy.table.bin in
+https://github.com/cubercsl/rime-flypy at 6613df2 ("bump to 20260627").
+
+Included:
+  flypy.table.bin                main table (Rime::Table/4.0)
+  flypy_sys.txt                  supplementary table
+  flypy_top.txt                  entries placed before the main table
+  flypy_full全码字.txt            full-code characters (beginner mode)
+  模式切换&补充简码方案.txt         mode switching and full-code words
+  flypy_ok.txt                   ok component decomposition
+
+Excluded:
+  二简次选 (secondary short codes), which is optional and off by default.
+
+Local changes:
+  flypy_sys.txt: the official file leaves the text of "ofbd 69" empty; it is
+  restored to ＇ as in rime-flypy 6613df2.

@@ -235,6 +235,13 @@ mod tests {
     }
 
     #[test]
+    fn includes_the_fullwidth_apostrophe_missing_from_the_official_table() {
+        assert!(lookup_candidates("ofbd", DictionaryMode::Expert)
+            .iter()
+            .any(|(_, word)| *word == "＇"));
+    }
+
+    #[test]
     fn reverse_looks_up_codes_for_single_characters() {
         let codes = lookup_codes_for_character('你', DictionaryMode::Expert);
         assert!(codes.contains(&"ni"));
