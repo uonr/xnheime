@@ -8,4 +8,5 @@ fn main() {
     }
     bridge.compile("xnheime-cxxbridge");
     println!("cargo:rerun-if-changed=src/lib.rs");
+    println!("cargo:rerun-if-changed=include/external_text.h");
 }

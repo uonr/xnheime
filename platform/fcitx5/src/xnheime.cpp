@@ -1,5 +1,5 @@
 #include "engine.h"
-#include "candidate_list_utils.h"
+#include "candidate_list.h"
 #include "key_policy.h"
 #include "paired_text.h"
 #include <fcitx-utils/capabilityflags.h>
@@ -17,30 +17,24 @@
 #include <fcitx/surroundingtext.h>
 #include <fcitx/text.h>
 #include <fcitx/userinterface.h>
-#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <memory>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <utility>
-
-#include "xnheime-cxx/src/lib.rs.h"
 
 namespace xnheime {
 namespace {
 
 FCITX_DEFINE_LOG_CATEGORY(xnheime_log, "xnheime");
 
+// Kept in step with USER_DICTIONARY_FILES in xnheime-core.
 constexpr std::array<const char *, 3> userDictionaryFiles = {
     "xnhe.txt", "flypy_top.txt", "flypy_user.txt"};
-
-using DictionaryFileRevision =
-    std::optional<std::pair<std::filesystem::file_time_type, std::uintmax_t>>;
-using DictionaryRevision = std::array<DictionaryFileRevision, 3>;
 
 std::filesystem::path userDictionaryDirectory() {
     if (const char *data = std::getenv("XDG_DATA_HOME"); data && *data) {
@@ -82,18 +76,14 @@ bool dictionaryEditorAvailable(const std::filesystem::path &editor) {
     return std::filesystem::is_regular_file(editor, error);
 }
 
+// Starts the editor's GTK service ahead of time: a cold GTK start is slow
+// enough to notice when adding an entry.
 void prewarmDictionaryEditor() {
     const auto editor = dictionaryEditorPath();
     if (dictionaryEditorAvailable(editor)) {
         fcitx::startProcess({editor.string(), "__xnheime_service__"});
     }
 }
-
-const fcitx::KeyList selectionKeys = {
-    fcitx::Key(FcitxKey_1), fcitx::Key(FcitxKey_2), fcitx::Key(FcitxKey_3),
-    fcitx::Key(FcitxKey_4), fcitx::Key(FcitxKey_5), fcitx::Key(FcitxKey_6),
-    fcitx::Key(FcitxKey_7), fcitx::Key(FcitxKey_8), fcitx::Key(FcitxKey_9),
-};
 
 DictionaryMode dictionaryMode(ConfigDictionaryMode mode) {
     switch (mode) {
@@ -104,7 +94,7 @@ DictionaryMode dictionaryMode(ConfigDictionaryMode mode) {
     case ConfigDictionaryMode::Beginner:
         return DictionaryMode::Beginner;
     }
-    throw std::logic_error("unknown dictionary mode");
+    return DictionaryMode::Expert;
 }
 
 SpecialKey specialKey(const fcitx::Key &key) {
@@ -135,101 +125,103 @@ SpecialKey specialKey(const fcitx::Key &key) {
     return SpecialKey::None;
 }
 
-} // namespace
+// Gives the engine the selection captured when the composition began, and
+// reads the clipboard only if the engine asks for it: copying a large
+// clipboard on every keystroke would add noticeable latency.
+class ContextExternalText final : public ExternalTextSource {
+public:
+    ContextExternalText(XnheimeEngine *engine,
+                        const fcitx::InputContext *inputContext,
+                        const std::optional<std::string> &selectedText)
+        : engine_(engine), inputContext_(inputContext),
+          selectedText_(selectedText) {}
 
-class XnheimeState;
+    bool selected_text(rust::String &text) const override {
+        if (!selectedText_) {
+            return false;
+        }
+        text = rust::String::lossy(*selectedText_);
+        return true;
+    }
+
+    bool clipboard_text(rust::String &text) const override {
+        try {
+            const auto clipboard = engine_->clipboardText(inputContext_);
+            if (!clipboard) {
+                return false;
+            }
+            text = rust::String::lossy(*clipboard);
+            return true;
+        } catch (const std::exception &error) {
+            FCITX_LOGC(xnheime_log, Warn)
+                << "Failed to read the clipboard: " << error.what();
+            return false;
+        }
+    }
+
+private:
+    XnheimeEngine *engine_;
+    const fcitx::InputContext *inputContext_;
+    const std::optional<std::string> &selectedText_;
+};
+
+} // namespace
 
 class XnheimeCandidateWord final : public fcitx::CandidateWord {
 public:
-    XnheimeCandidateWord(XnheimeState *state, size_t index,
+    XnheimeCandidateWord(XnheimeState *state, uint32_t index,
                          const Candidate &candidate);
     void select(fcitx::InputContext *inputContext) const override;
 
 private:
     XnheimeState *state_;
-    size_t index_;
+    uint32_t index_;
     CandidateAction action_;
 };
 
-class XnheimeState final : public fcitx::InputContextProperty {
+class XnheimeState final : public fcitx::InputContextProperty,
+                           public CandidateNavigator {
 public:
     XnheimeState(XnheimeEngine *engine, fcitx::InputContext *inputContext)
         : engine_(engine), inputContext_(inputContext),
           session_(new_session()), dictionaryMode_(engine_->dictionaryMode()) {
-        session_->set_dictionary_mode(dictionaryMode(dictionaryMode_));
-        reloadUserDictionary();
+        applyDictionaryMode();
+        syncUserDictionary();
     }
 
     bool composing() const { return mode_ != CompositionMode::Idle; }
     uint32_t candidateCount() const { return candidateCount_; }
 
+    // Returns false when the engine failed and the key should reach the
+    // application unchanged.
     bool handle(const KeyAction &action) {
-        try {
-            switch (action.kind) {
-            case KeyActionKind::PassThrough:
-                return true;
-            case KeyActionKind::InputText:
-                inputText(action.text);
-                break;
-            case KeyActionKind::InsertDirect:
-                applyResult(session_->insert_direct(action.text));
-                break;
-            case KeyActionKind::EnterInline:
-                applyResult(session_->enter_inline(action.text));
-                break;
-            case KeyActionKind::Commit:
-            case KeyActionKind::CommitAndPassThrough:
-                applyResult(session_->commit());
-                break;
-            case KeyActionKind::CommitCode:
-                applyResult(session_->commit_code());
-                break;
-            case KeyActionKind::Cancel:
-                applyResult(session_->cancel(true));
-                break;
-            case KeyActionKind::MoveCandidate:
-                applyResult(session_->move_candidate(action.offset));
-                break;
-            }
+        switch (action.kind) {
+        case KeyActionKind::PassThrough:
             return true;
-        } catch (const std::exception &error) {
-            FCITX_LOGC(xnheime_log, Error) << error.what();
-            return false;
+        case KeyActionKind::InputText:
+            return inputText(action.text);
+        case KeyActionKind::InsertDirect:
+            return dispatch([&] { return session_->insert_direct(action.text); });
+        case KeyActionKind::EnterInline:
+            return dispatch([&] { return session_->enter_inline(action.text); });
+        case KeyActionKind::Commit:
+        case KeyActionKind::CommitAndPassThrough:
+            return dispatch([&] { return session_->commit(); });
+        case KeyActionKind::CommitCode:
+            return dispatch([&] { return session_->commit_code(); });
+        case KeyActionKind::Cancel:
+            return dispatch([&] { return session_->cancel(true); });
+        case KeyActionKind::MoveCandidate:
+            return dispatch(
+                [&] { return session_->move_candidate(action.offset); });
         }
+        return false;
     }
 
-    void inputText(const std::string &text) {
-        if (mode_ == CompositionMode::Idle) {
-            reloadUserDictionaryIfChanged();
-            const auto &surrounding = inputContext_->surroundingText();
-            hasSelectedText_ = surrounding.isValid() &&
-                               surrounding.anchor() != surrounding.cursor();
-            selectedText_ = hasSelectedText_ ? surrounding.selectedText() : "";
-        }
-        const auto clipboard = engine_->clipboardText(inputContext_);
-        ExternalText externalText{hasSelectedText_, selectedText_,
-                                  clipboard.has_value(),
-                                  clipboard.value_or(std::string())};
-        applyResult(session_->input_text(text, externalText));
-    }
-
-    void applyResult(DispatchResult result) {
-        mode_ = result.mode;
-        candidateCount_ = result.candidate_count;
-        for (const auto &effect : result.effects) {
-            apply(effect);
-        }
-        if (mode_ == CompositionMode::Idle) {
-            selectedText_.clear();
-            hasSelectedText_ = false;
-        }
-        updateUI();
-    }
-
-    void select(size_t index, CandidateAction action) {
+    void select(uint32_t index, CandidateAction action) {
         switch (action) {
         case CandidateAction::None:
-            applyResult(session_->select_candidate(static_cast<uint32_t>(index)));
+            dispatch([&] { return session_->select_candidate(index); });
             break;
         case CandidateAction::AddUserEntry:
             inputText("+");
@@ -240,22 +232,19 @@ public:
         }
     }
 
-    void clear() { applyResult(session_->cancel(true)); }
+    void moveCandidate(int offset) override {
+        dispatch([&] { return session_->move_candidate(offset); });
+    }
+
+    void clear() { dispatch([&] { return session_->cancel(true); }); }
 
     void setDictionaryMode(ConfigDictionaryMode mode) {
         if (mode == dictionaryMode_) {
             return;
         }
         dictionaryMode_ = mode;
-        session_->set_dictionary_mode(dictionaryMode(mode));
-        mode_ = CompositionMode::Idle;
-        candidateCount_ = 0;
-        preedit_.clear();
-        auxiliary_.clear();
-        selectedText_.clear();
-        hasSelectedText_ = false;
-        inputContext_->inputPanel().reset();
-        updateUI();
+        applyDictionaryMode();
+        resetComposition();
     }
 
     void shiftPressed(fcitx::KeySym sym) {
@@ -267,14 +256,93 @@ public:
         if (std::exchange(pendingShift_, 0) != released || !composing()) {
             return false;
         }
-        applyResult(released == 1 ? session_->enter_inline("")
-                                  : session_->commit_code());
-        return true;
+        return dispatch([&] {
+            return released == 1 ? session_->enter_inline("")
+                                 : session_->commit_code();
+        });
     }
 
     void cancelPendingShift() { pendingShift_ = 0; }
 
 private:
+    bool inputText(const std::string &text) {
+        if (mode_ == CompositionMode::Idle) {
+            beginComposition();
+        }
+        const ContextExternalText externalText(engine_, inputContext_,
+                                               selectedText_);
+        return dispatch(
+            [&] { return session_->input_text(text, externalText); });
+    }
+
+    void beginComposition() {
+        syncUserDictionary();
+        const auto &surrounding = inputContext_->surroundingText();
+        if (surrounding.isValid() &&
+            surrounding.anchor() != surrounding.cursor()) {
+            selectedText_ = surrounding.selectedText();
+        } else {
+            selectedText_.reset();
+        }
+    }
+
+    void syncUserDictionary() {
+        engine_->refreshUserDictionary();
+        const auto generation = engine_->userDictionaryGeneration();
+        if (userDictionaryGeneration_ != generation) {
+            session_->set_user_dictionary(engine_->userDictionary());
+            userDictionaryGeneration_ = generation;
+        }
+    }
+
+    void applyDictionaryMode() {
+        try {
+            session_->set_dictionary_mode(dictionaryMode(dictionaryMode_));
+        } catch (const std::exception &error) {
+            FCITX_LOGC(xnheime_log, Error) << error.what();
+        }
+    }
+
+    // Runs one engine operation and applies its effects. On failure, logs it
+    // and resets the composition so the input context stays usable.
+    template <typename Operation>
+    bool dispatch(Operation &&operation) {
+        try {
+            applyResult(operation());
+            return true;
+        } catch (const std::exception &error) {
+            FCITX_LOGC(xnheime_log, Error) << error.what();
+        } catch (...) {
+            FCITX_LOGC(xnheime_log, Error) << "Unknown engine failure";
+        }
+        session_->reset();
+        resetComposition();
+        return false;
+    }
+
+    void applyResult(const DispatchResult &result) {
+        mode_ = result.mode;
+        candidateCount_ = result.candidate_count;
+        for (const auto &effect : result.effects) {
+            apply(effect);
+        }
+        if (mode_ == CompositionMode::Idle) {
+            selectedText_.reset();
+        }
+        updateUI();
+    }
+
+    void resetComposition() {
+        mode_ = CompositionMode::Idle;
+        candidateCount_ = 0;
+        preedit_.clear();
+        auxiliary_.clear();
+        selectedText_.reset();
+        pendingShift_ = 0;
+        inputContext_->inputPanel().reset();
+        updateUI();
+    }
+
     void apply(const Effect &effect) {
         switch (effect.kind) {
         case EffectKind::InsertText:
@@ -315,29 +383,6 @@ private:
         auxiliary_.clear();
     }
 
-    void reloadUserDictionary() {
-        const auto directory = userDictionaryDirectory();
-        dictionaryRevision_ = dictionaryRevision(directory);
-        if (directory.empty()) {
-            return;
-        }
-        try {
-            session_->load_user_dictionary(directory.string());
-        } catch (const std::exception &error) {
-            FCITX_LOGC(xnheime_log, Warn)
-                << "Failed to load user dictionary from " << directory
-                << ": " << error.what();
-        }
-    }
-
-    void reloadUserDictionaryIfChanged() {
-        const auto revision = dictionaryRevision(userDictionaryDirectory());
-        if (revision == dictionaryRevision_) {
-            return;
-        }
-        reloadUserDictionary();
-    }
-
     void commitPairedText(const std::string &before,
                           const std::string &after) {
         const auto paired = makePairedText(before, after);
@@ -354,19 +399,22 @@ private:
     }
 
     void showCandidates(const Effect &effect) {
-        auto list = std::make_unique<fcitx::CommonCandidateList>();
+        auto &panel = inputContext_->inputPanel();
+        if (effect.candidates.empty()) {
+            panel.setCandidateList(nullptr);
+            return;
+        }
+        auto list = std::make_unique<PagedCandidateList>(
+            this, static_cast<int>(candidate_page_size()),
+            static_cast<int>(effect.page_start),
+            static_cast<int>(effect.total_candidates),
+            static_cast<int>(effect.selected_index));
         for (size_t index = 0; index < effect.candidates.size(); ++index) {
-            list->append<XnheimeCandidateWord>(this, index, effect.candidates[index]);
+            list->append(std::make_unique<XnheimeCandidateWord>(
+                this, effect.page_start + static_cast<uint32_t>(index),
+                effect.candidates[index]));
         }
-        list->setPageSize(9);
-        list->setSelectionKey(selectionKeys);
-        list->setCursorIncludeUnselected(false);
-        if (!effect.candidates.empty()) {
-            const auto selectedIndex = static_cast<int>(std::min<size_t>(
-                effect.selected_index, effect.candidates.size() - 1));
-            setCandidateCursor(*list, selectedIndex);
-        }
-        inputContext_->inputPanel().setCandidateList(std::move(list));
+        panel.setCandidateList(std::move(list));
     }
 
     void updateUI() {
@@ -376,12 +424,15 @@ private:
             panel.setPreedit(fcitx::Text());
         } else if (inputContext_->capabilityFlags().test(
                        fcitx::CapabilityFlag::Preedit)) {
-            panel.setClientPreedit(
-                fcitx::Text(preedit_, fcitx::TextFormatFlag::HighLight));
+            fcitx::Text preedit(preedit_, fcitx::TextFormatFlag::HighLight);
+            preedit.setCursor(static_cast<int>(preedit_.size()));
+            panel.setClientPreedit(preedit);
             panel.setPreedit(fcitx::Text());
         } else {
+            fcitx::Text preedit(preedit_);
+            preedit.setCursor(static_cast<int>(preedit_.size()));
             panel.setClientPreedit(fcitx::Text());
-            panel.setPreedit(fcitx::Text(preedit_));
+            panel.setPreedit(preedit);
         }
         panel.setAuxDown(fcitx::Text(auxiliary_));
         inputContext_->updatePreedit();
@@ -397,16 +448,14 @@ private:
     uint32_t candidateCount_ = 0;
     std::string preedit_;
     std::string auxiliary_;
-    std::string selectedText_;
-    bool hasSelectedText_ = false;
+    std::optional<std::string> selectedText_;
     int pendingShift_ = 0;
-    DictionaryRevision dictionaryRevision_;
+    std::optional<std::uint64_t> userDictionaryGeneration_;
 };
 
-XnheimeCandidateWord::XnheimeCandidateWord(
-    XnheimeState *state, size_t index, const Candidate &candidate)
-    : state_(state), index_(index),
-      action_(candidate.action) {
+XnheimeCandidateWord::XnheimeCandidateWord(XnheimeState *state, uint32_t index,
+                                           const Candidate &candidate)
+    : state_(state), index_(index), action_(candidate.action) {
     setText(fcitx::Text(static_cast<std::string>(candidate.text)));
     if (!candidate.code.empty()) {
         setComment(fcitx::Text(static_cast<std::string>(candidate.code)));
@@ -418,16 +467,19 @@ XnheimeCandidateWord::XnheimeCandidateWord(
 
 void XnheimeCandidateWord::select(fcitx::InputContext *inputContext) const {
     FCITX_UNUSED(inputContext);
+    // Selecting replaces the candidate list, which destroys this word.
     state_->select(index_, action_);
 }
 
 XnheimeEngine::XnheimeEngine(fcitx::Instance *instance)
-    : instance_(instance), factory_([this](fcitx::InputContext &inputContext) {
+    : instance_(instance), userDictionary_(empty_user_dictionary()),
+      factory_([this](fcitx::InputContext &inputContext) {
           return new XnheimeState(this, &inputContext);
       }) {
+    fcitx::readAsIni(config_, "conf/xnheime.conf");
+    refreshUserDictionary();
     instance_->inputContextManager().registerProperty("xnheimeState", &factory_);
     prewarmDictionaryEditor();
-    reloadConfig();
 }
 
 std::optional<std::string>
@@ -438,9 +490,36 @@ XnheimeEngine::clipboardText(const fcitx::InputContext *inputContext) {
     return std::nullopt;
 }
 
-void XnheimeEngine::keyEvent(const fcitx::InputMethodEntry &, fcitx::KeyEvent &event) {
+void XnheimeEngine::refreshUserDictionary() {
+    const auto directory = userDictionaryDirectory();
+    const auto revision = dictionaryRevision(directory);
+    if (userDictionaryRevision_ == revision) {
+        return;
+    }
+    // Record the revision even when loading fails, so a broken file is not
+    // reparsed on every composition until it changes again.
+    userDictionaryRevision_ = revision;
+    if (directory.empty()) {
+        return;
+    }
+    try {
+        userDictionary_ = load_user_dictionary(directory.string());
+        ++userDictionaryGeneration_;
+        FCITX_LOGC(xnheime_log, Info)
+            << "Loaded " << userDictionary_->entry_count()
+            << " user dictionary entries from " << directory;
+    } catch (const std::exception &error) {
+        FCITX_LOGC(xnheime_log, Warn)
+            << "Failed to load user dictionary from " << directory << ": "
+            << error.what();
+    }
+}
+
+void XnheimeEngine::keyEvent(const fcitx::InputMethodEntry &,
+                             fcitx::KeyEvent &event) {
     auto *state = event.inputContext()->propertyFor(&factory_);
-    const auto rawSym = event.rawKey().sym();
+    const auto &rawKey = event.rawKey();
+    const auto rawSym = rawKey.sym();
     const bool shiftKey = rawSym == FcitxKey_Shift_L || rawSym == FcitxKey_Shift_R;
     if (event.isRelease()) {
         if (shiftKey && state->shiftReleased(rawSym)) {
@@ -453,15 +532,15 @@ void XnheimeEngine::keyEvent(const fcitx::InputMethodEntry &, fcitx::KeyEvent &e
         return;
     }
     state->cancelPendingShift();
-    const auto states = event.key().states();
+    const auto key = event.key();
+    const auto states = key.states();
     const bool applicationShortcut = states.testAny(fcitx::KeyState::Ctrl) ||
                                      states.testAny(fcitx::KeyState::Alt) ||
                                      states.testAny(fcitx::KeyState::Super);
-    const auto key = event.key();
     const auto action = keyAction(
         specialKey(key), fcitx::Key::keySymToUTF8(key.sym()),
-        event.rawKey().states().test(fcitx::KeyState::Shift),
-        applicationShortcut, state->composing(), state->candidateCount());
+        rawKey.states().test(fcitx::KeyState::Shift), applicationShortcut,
+        state->composing(), state->candidateCount());
     if (action.kind == KeyActionKind::PassThrough) {
         return;
     }
@@ -488,10 +567,12 @@ void XnheimeEngine::reloadConfig() {
     if (!factory_.registered()) {
         return;
     }
-    instance_->inputContextManager().foreach([this](fcitx::InputContext *inputContext) {
-        inputContext->propertyFor(&factory_)->setDictionaryMode(dictionaryMode());
-        return true;
-    });
+    instance_->inputContextManager().foreach(
+        [this](fcitx::InputContext *inputContext) {
+            inputContext->propertyFor(&factory_)->setDictionaryMode(
+                dictionaryMode());
+            return true;
+        });
 }
 
 void XnheimeEngine::setConfig(const fcitx::RawConfig &config) {

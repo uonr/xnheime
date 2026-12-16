@@ -40,6 +40,7 @@ set(XNHEIME_CXX_HEADER
 file(GLOB_RECURSE XNHEIME_RUST_SOURCES CONFIGURE_DEPENDS
     "${XNHEIME_ROOT}/crates/xnheime-core/src/*.rs"
     "${XNHEIME_ROOT}/crates/xnheime-cxx/src/*.rs"
+    "${XNHEIME_ROOT}/crates/xnheime-cxx/include/*.h"
     "${XNHEIME_ROOT}/crates/xnheime-dict-editor/src/*.rs")
 file(GLOB_RECURSE XNHEIME_DICTIONARY_SOURCES CONFIGURE_DEPENDS
     "${XNHEIME_ROOT}/data/flypy/*")
@@ -69,14 +70,20 @@ add_custom_command(
 add_custom_target(xnheime-cxx-artifacts DEPENDS
     "${XNHEIME_RUST_LIBRARY}" "${XNHEIME_CXX_HEADER}"
     "${XNHEIME_DICTIONARY_EDITOR}")
+# Cargo creates it during the build, but imported targets need it to exist now.
+file(MAKE_DIRECTORY "${XNHEIME_CXX_INCLUDE_DIR}")
 add_library(xnheime-cxx STATIC IMPORTED GLOBAL)
-set_target_properties(xnheime-cxx PROPERTIES IMPORTED_LOCATION "${XNHEIME_RUST_LIBRARY}")
+# The generated bridge header includes headers from the crate itself, such as
+# xnheime-cxx/include/external_text.h.
+set_target_properties(xnheime-cxx PROPERTIES
+    IMPORTED_LOCATION "${XNHEIME_RUST_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES
+        "${XNHEIME_CXX_INCLUDE_DIR};${XNHEIME_ROOT}/crates")
 add_dependencies(xnheime-cxx xnheime-cxx-artifacts)
 
 add_library(xnheime SHARED src/xnheime.cpp)
 add_dependencies(xnheime xnheime-cxx-artifacts)
 target_compile_features(xnheime PRIVATE cxx_std_17)
-target_include_directories(xnheime PRIVATE "${XNHEIME_CXX_INCLUDE_DIR}")
 target_compile_definitions(xnheime PRIVATE
     XNHEIME_DICTIONARY_EDITOR_COMMAND="${XNHEIME_DICTIONARY_EDITOR_COMMAND}")
 target_link_libraries(xnheime PRIVATE xnheime-cxx Fcitx5::Core Fcitx5::Config
@@ -95,7 +102,7 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(xnheime-cxx-smoke tests/cxx_smoke.cpp)
     add_dependencies(xnheime-cxx-smoke xnheime-cxx-artifacts)
-    target_include_directories(xnheime-cxx-smoke PRIVATE "${XNHEIME_CXX_INCLUDE_DIR}")
+    target_compile_features(xnheime-cxx-smoke PRIVATE cxx_std_17)
     target_link_libraries(xnheime-cxx-smoke PRIVATE xnheime-cxx Threads::Threads
         ${CMAKE_DL_LIBS} m)
     add_test(NAME xnheime-cxx-smoke COMMAND xnheime-cxx-smoke)
