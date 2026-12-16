@@ -97,32 +97,46 @@ DictionaryMode dictionaryMode(ConfigDictionaryMode mode) {
     return DictionaryMode::Expert;
 }
 
+// Matches the keysym alone: Shift+Return should still commit instead of
+// inserting a carriage return. Ctrl, Alt and the like are shortcuts and are
+// handled before this.
 SpecialKey specialKey(const fcitx::Key &key) {
-    if (key.check(FcitxKey_Return) || key.check(FcitxKey_KP_Enter)) {
+    switch (key.sym()) {
+    case FcitxKey_Return:
+    case FcitxKey_KP_Enter:
         return SpecialKey::Return;
-    }
-    if (key.check(FcitxKey_Escape)) {
+    case FcitxKey_Escape:
         return SpecialKey::Escape;
-    }
-    if (key.check(FcitxKey_Tab)) {
+    case FcitxKey_Tab:
+    case FcitxKey_KP_Tab:
+    case FcitxKey_ISO_Left_Tab:
         return SpecialKey::Tab;
-    }
-    if (key.check(FcitxKey_BackSpace)) {
+    case FcitxKey_BackSpace:
         return SpecialKey::Backspace;
-    }
-    if (key.check(FcitxKey_Left)) {
+    case FcitxKey_Left:
+    case FcitxKey_KP_Left:
         return SpecialKey::Left;
-    }
-    if (key.check(FcitxKey_Right)) {
+    case FcitxKey_Right:
+    case FcitxKey_KP_Right:
         return SpecialKey::Right;
-    }
-    if (key.check(FcitxKey_Up)) {
+    case FcitxKey_Up:
+    case FcitxKey_KP_Up:
         return SpecialKey::Up;
-    }
-    if (key.check(FcitxKey_Down)) {
+    case FcitxKey_Down:
+    case FcitxKey_KP_Down:
         return SpecialKey::Down;
+    case FcitxKey_Page_Up:
+    case FcitxKey_KP_Page_Up:
+        return SpecialKey::PageUp;
+    case FcitxKey_Page_Down:
+    case FcitxKey_KP_Page_Down:
+        return SpecialKey::PageDown;
+    case FcitxKey_Delete:
+    case FcitxKey_KP_Delete:
+        return SpecialKey::Delete;
+    default:
+        return SpecialKey::None;
     }
-    return SpecialKey::None;
 }
 
 bool isApplicationShortcut(fcitx::KeyStates states) {
@@ -204,6 +218,7 @@ public:
     bool handle(const KeyAction &action) {
         switch (action.kind) {
         case KeyActionKind::PassThrough:
+        case KeyActionKind::Ignore:
             return true;
         case KeyActionKind::InputText:
             return inputText(action.text);
@@ -433,8 +448,11 @@ private:
             panel.setPreedit(fcitx::Text());
         } else if (inputContext_->capabilityFlags().test(
                        fcitx::CapabilityFlag::Preedit)) {
+            // The candidate window follows the client cursor; keeping it at
+            // the start stops the window from shifting with every letter.
+            // The highlight already marks the whole code.
             fcitx::Text preedit(preedit_, fcitx::TextFormatFlag::HighLight);
-            preedit.setCursor(static_cast<int>(preedit_.size()));
+            preedit.setCursor(0);
             panel.setClientPreedit(preedit);
             panel.setPreedit(fcitx::Text());
         } else {

@@ -17,6 +17,9 @@ enum class SpecialKey {
     Right,
     Up,
     Down,
+    PageUp,
+    PageDown,
+    Delete,
 };
 
 enum class KeyActionKind {
@@ -29,6 +32,8 @@ enum class KeyActionKind {
     Cancel,
     MoveCandidate,
     CommitAndPassThrough,
+    // Swallows the key without changing the composition.
+    Ignore,
 };
 
 struct KeyAction {
@@ -40,6 +45,13 @@ struct KeyAction {
     std::string text;
     int32_t offset = 0;
 };
+
+// Keysyms such as Delete, Linefeed and Clear translate to control characters,
+// which are keys to act on rather than text to type.
+inline bool isControlText(const std::string &text) {
+    return text.size() == 1 &&
+           (static_cast<unsigned char>(text[0]) < 0x20 || text[0] == 0x7f);
+}
 
 inline bool isAsciiLetter(const std::string &text) {
     return text.size() == 1 &&
@@ -106,6 +118,17 @@ inline KeyAction keyAction(SpecialKey key, std::string text,
         }
         return {composing ? KeyActionKind::CommitAndPassThrough
                           : KeyActionKind::PassThrough};
+    case SpecialKey::PageUp:
+    case SpecialKey::PageDown:
+        if (candidateCount > 1) {
+            return {KeyActionKind::MoveCandidate, {},
+                    key == SpecialKey::PageUp ? -9 : 9};
+        }
+        return {composing ? KeyActionKind::CommitAndPassThrough
+                          : KeyActionKind::PassThrough};
+    case SpecialKey::Delete:
+        // There is nothing after the cursor inside the marked text.
+        return {composing ? KeyActionKind::Ignore : KeyActionKind::PassThrough};
     case SpecialKey::None:
         break;
     }
@@ -118,8 +141,11 @@ inline KeyAction keyAction(SpecialKey key, std::string text,
             return {KeyActionKind::MoveCandidate, {}, 9};
         }
     }
-    if (text.empty()) {
-        return {};
+    if (text.empty() || isControlText(text)) {
+        // Navigation, function and other non-text keys: finish the
+        // composition so the key acts on what the user sees.
+        return {composing ? KeyActionKind::CommitAndPassThrough
+                          : KeyActionKind::PassThrough};
     }
     if (isAsciiLetter(text) && (modifiers.shift || modifiers.capsLock)) {
         if (modifiers.capsLock) {

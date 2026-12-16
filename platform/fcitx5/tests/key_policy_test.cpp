@@ -93,5 +93,46 @@ int main() {
     if (capsDigit.kind != KeyActionKind::InputText || capsDigit.text != "1") {
         return 11;
     }
+
+    // Delete reaches the application unchanged when idle; it used to be
+    // translated to "\x7f" and turned into a backspace.
+    if (xnheime::keyAction(SpecialKey::Delete, "\x7f", plain(), false, 0).kind !=
+        KeyActionKind::PassThrough) {
+        return 12;
+    }
+    if (xnheime::keyAction(SpecialKey::Delete, "\x7f", plain(), true, 3).kind !=
+        KeyActionKind::Ignore) {
+        return 13;
+    }
+    // Other control characters are never typed as text.
+    for (const char *control : {"\n", "\x0b", "\r"}) {
+        if (xnheime::keyAction(SpecialKey::None, control, plain(), false, 0)
+                .kind != KeyActionKind::PassThrough) {
+            return 14;
+        }
+        if (xnheime::keyAction(SpecialKey::None, control, plain(), true, 3)
+                .kind != KeyActionKind::CommitAndPassThrough) {
+            return 15;
+        }
+    }
+    // Non-text keys such as Home finish the composition before acting.
+    if (xnheime::keyAction(SpecialKey::None, "", plain(), true, 3).kind !=
+            KeyActionKind::CommitAndPassThrough ||
+        xnheime::keyAction(SpecialKey::None, "", plain(), false, 0).kind !=
+            KeyActionKind::PassThrough) {
+        return 16;
+    }
+    const auto pageDown =
+        xnheime::keyAction(SpecialKey::PageDown, "", plain(), true, 20);
+    const auto pageUp =
+        xnheime::keyAction(SpecialKey::PageUp, "", plain(), true, 20);
+    if (pageDown.kind != KeyActionKind::MoveCandidate || pageDown.offset != 9 ||
+        pageUp.kind != KeyActionKind::MoveCandidate || pageUp.offset != -9) {
+        return 17;
+    }
+    if (xnheime::keyAction(SpecialKey::PageDown, "", plain(), false, 0).kind !=
+        KeyActionKind::PassThrough) {
+        return 18;
+    }
     return 0;
 }
