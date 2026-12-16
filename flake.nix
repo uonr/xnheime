@@ -15,15 +15,18 @@
           inherit system;
           overlays = [ rust-overlay.overlays.default ];
         };
-        rustToolchain = pkgs.rust-bin.stable.latest.default.override {
+        # The package only builds for the host; the iOS targets are for the
+        # development shell and the Apple builds.
+        hostRustToolchain = pkgs.rust-bin.stable.latest.default;
+        rustToolchain = hostRustToolchain.override {
           targets = [
             "aarch64-apple-ios"
             "aarch64-apple-ios-sim"
           ];
         };
         rustPlatform = pkgs.makeRustPlatform {
-          cargo = rustToolchain;
-          rustc = rustToolchain;
+          cargo = hostRustToolchain;
+          rustc = hostRustToolchain;
         };
         fcitx5Xnheime = rustPlatform.buildRustPackage {
           pname = "fcitx5-xnheime";
@@ -44,6 +47,9 @@
             cmake
             ninja
             pkg-config
+            # Gives the GTK dictionary editor its GSettings schemas, icons and
+            # theme settings; it also wraps programs in libexec.
+            wrapGAppsHook4
           ];
           buildInputs = with pkgs; [
             fcitx5
