@@ -47,11 +47,36 @@ inline bool isAsciiLetter(const std::string &text) {
             (text[0] >= 'A' && text[0] <= 'Z'));
 }
 
-inline KeyAction keyAction(SpecialKey key, std::string text, bool shift,
-                           bool applicationShortcut, bool composing,
+struct KeyModifiers {
+    bool shift = false;
+    bool capsLock = false;
+    // Ctrl, Alt, Super and the like: the key is meant for the application.
+    bool applicationShortcut = false;
+};
+
+// Letters typed with Caps Lock on are written as they are, like Shift+letter.
+// Their case follows Caps Lock and Shift rather than the keysym, which differs
+// between keyboard layouts and frontends.
+inline std::string capsLockLetter(const std::string &letter, bool shift) {
+    const char character = letter[0];
+    const bool upper = !shift;
+    if (upper && character >= 'a' && character <= 'z') {
+        return std::string(1, static_cast<char>(character - 'a' + 'A'));
+    }
+    if (!upper && character >= 'A' && character <= 'Z') {
+        return std::string(1, static_cast<char>(character - 'A' + 'a'));
+    }
+    return letter;
+}
+
+inline KeyAction keyAction(SpecialKey key, std::string text,
+                           KeyModifiers modifiers, bool composing,
                            uint32_t candidateCount) {
-    if (applicationShortcut) {
-        return {};
+    if (modifiers.applicationShortcut) {
+        // Finish the composition first, so the shortcut acts on the text the
+        // user sees instead of leaving stale marked text behind.
+        return {composing ? KeyActionKind::CommitAndPassThrough
+                          : KeyActionKind::PassThrough};
     }
 
     switch (key) {
@@ -96,7 +121,10 @@ inline KeyAction keyAction(SpecialKey key, std::string text, bool shift,
     if (text.empty()) {
         return {};
     }
-    if (shift && isAsciiLetter(text)) {
+    if (isAsciiLetter(text) && (modifiers.shift || modifiers.capsLock)) {
+        if (modifiers.capsLock) {
+            text = capsLockLetter(text, modifiers.shift);
+        }
         return {composing ? KeyActionKind::EnterInline
                           : KeyActionKind::InsertDirect,
                 std::move(text)};

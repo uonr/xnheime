@@ -125,6 +125,13 @@ SpecialKey specialKey(const fcitx::Key &key) {
     return SpecialKey::None;
 }
 
+bool isApplicationShortcut(fcitx::KeyStates states) {
+    return states.testAny(fcitx::KeyStates{
+        fcitx::KeyState::Ctrl, fcitx::KeyState::Alt, fcitx::KeyState::Super,
+        fcitx::KeyState::Super2, fcitx::KeyState::Hyper,
+        fcitx::KeyState::Hyper2, fcitx::KeyState::Meta});
+}
+
 // Gives the engine the selection captured when the composition began, and
 // reads the clipboard only if the engine asks for it: copying a large
 // clipboard on every keystroke would add noticeable latency.
@@ -247,8 +254,10 @@ public:
         resetComposition();
     }
 
-    void shiftPressed(fcitx::KeySym sym) {
-        pendingShift_ = sym == FcitxKey_Shift_R ? 2 : 1;
+    void shiftPressed(fcitx::KeySym sym, bool withOtherModifiers) {
+        pendingShift_ = withOtherModifiers ? 0
+                        : sym == FcitxKey_Shift_R ? 2
+                                                  : 1;
     }
 
     bool shiftReleased(fcitx::KeySym sym) {
@@ -521,6 +530,7 @@ void XnheimeEngine::keyEvent(const fcitx::InputMethodEntry &,
     const auto &rawKey = event.rawKey();
     const auto rawSym = rawKey.sym();
     const bool shiftKey = rawSym == FcitxKey_Shift_L || rawSym == FcitxKey_Shift_R;
+    const bool shortcut = isApplicationShortcut(rawKey.states());
     if (event.isRelease()) {
         if (shiftKey && state->shiftReleased(rawSym)) {
             event.filterAndAccept();
@@ -528,19 +538,23 @@ void XnheimeEngine::keyEvent(const fcitx::InputMethodEntry &,
         return;
     }
     if (shiftKey) {
-        state->shiftPressed(rawSym);
+        state->shiftPressed(rawSym, shortcut);
         return;
     }
     state->cancelPendingShift();
+    // Ctrl, Alt and the like on their own do nothing until a key follows.
+    if (rawKey.isModifier()) {
+        return;
+    }
+
     const auto key = event.key();
-    const auto states = key.states();
-    const bool applicationShortcut = states.testAny(fcitx::KeyState::Ctrl) ||
-                                     states.testAny(fcitx::KeyState::Alt) ||
-                                     states.testAny(fcitx::KeyState::Super);
-    const auto action = keyAction(
-        specialKey(key), fcitx::Key::keySymToUTF8(key.sym()),
-        rawKey.states().test(fcitx::KeyState::Shift), applicationShortcut,
-        state->composing(), state->candidateCount());
+    KeyModifiers modifiers;
+    modifiers.shift = rawKey.states().test(fcitx::KeyState::Shift);
+    modifiers.capsLock = rawKey.states().test(fcitx::KeyState::CapsLock);
+    modifiers.applicationShortcut = shortcut;
+    const auto action =
+        keyAction(specialKey(key), fcitx::Key::keySymToUTF8(key.sym()),
+                  modifiers, state->composing(), state->candidateCount());
     if (action.kind == KeyActionKind::PassThrough) {
         return;
     }
