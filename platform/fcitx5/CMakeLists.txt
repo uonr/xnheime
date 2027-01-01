@@ -97,6 +97,17 @@ install(PROGRAMS "${XNHEIME_DICTIONARY_EDITOR}"
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/xnheime-addon.conf"
         RENAME xnheime.conf DESTINATION "${FCITX_INSTALL_PKGDATADIR}/addon")
 install(FILES xnheime.conf DESTINATION "${FCITX_INSTALL_PKGDATADIR}/inputmethod")
+set(XNHEIME_ICON_INSTALL_DIR
+    "${FCITX_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
+install(FILES icons/fcitx-xnheime.svg
+        RENAME org.fcitx.Fcitx5.fcitx-xnheime.svg
+        DESTINATION "${XNHEIME_ICON_INSTALL_DIR}")
+install(CODE "
+    file(CREATE_LINK
+        org.fcitx.Fcitx5.fcitx-xnheime.svg
+        \"\$ENV{DESTDIR}${XNHEIME_ICON_INSTALL_DIR}/fcitx-xnheime.svg\"
+        SYMBOLIC)
+")
 
 include(CTest)
 if(BUILD_TESTING)

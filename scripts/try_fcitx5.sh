@@ -52,18 +52,24 @@ build_and_stage() {
     mkdir -p \
         "$trial_root/lib/fcitx5" \
         "$trial_root/share/fcitx5/addon" \
-        "$trial_root/share/fcitx5/inputmethod"
+        "$trial_root/share/fcitx5/inputmethod" \
+        "$trial_root/share/icons/hicolor/scalable/apps"
     cp "$build_dir/xnheime.so" "$trial_root/lib/fcitx5/"
     cp "$build_dir/xnheime-addon.conf" \
         "$trial_root/share/fcitx5/addon/xnheime.conf"
     cp "$repo_root/platform/fcitx5/xnheime.conf" \
         "$trial_root/share/fcitx5/inputmethod/"
+    cp "$repo_root/platform/fcitx5/icons/fcitx-xnheime.svg" \
+        "$trial_root/share/icons/hicolor/scalable/apps/org.fcitx.Fcitx5.fcitx-xnheime.svg"
+    ln -sf org.fcitx.Fcitx5.fcitx-xnheime.svg \
+        "$trial_root/share/icons/hicolor/scalable/apps/fcitx-xnheime.svg"
 }
 
 start_fcitx() {
     mode="$1"
     addon_dirs="$trial_root/lib/fcitx5"
     data_dirs="$trial_root/share/fcitx5"
+    xdg_data_dirs="$trial_root/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
     if [ -n "${FCITX_ADDON_DIRS:-}" ]; then
         addon_dirs="$addon_dirs:$FCITX_ADDON_DIRS"
     fi
@@ -76,12 +82,14 @@ start_fcitx() {
         echo "Starting fcitx5 in the foreground; press Ctrl-C to stop." >&2
         FCITX_ADDON_DIRS="$addon_dirs" \
         FCITX_DATA_DIRS="$data_dirs" \
+        XDG_DATA_DIRS="$xdg_data_dirs" \
         FCITX_LOG_LEVEL="${FCITX_LOG_LEVEL:-debug}" \
             exec fcitx5
     fi
 
     FCITX_ADDON_DIRS="$addon_dirs" \
     FCITX_DATA_DIRS="$data_dirs" \
+    XDG_DATA_DIRS="$xdg_data_dirs" \
         fcitx5 -rd
     echo "Development addon started from: $trial_root"
     echo "Open fcitx5-configtool and add Xnheime / 萧何输入法."
