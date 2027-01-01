@@ -225,6 +225,24 @@ public:
 
     void clear() { dispatch([&] { return session_->cancel(true); }); }
 
+    void deactivate() {
+        pendingShift_ = 0;
+        repeatSuppressor_.reset();
+        clear();
+    }
+
+    bool shouldIgnoreRepeat(KeyIdentity key, bool repeat,
+                            bool applicationShortcut) const {
+        return repeatSuppressor_.shouldIgnore(key, repeat, applicationShortcut);
+    }
+
+    void recordKeyPress(KeyIdentity key, KeyActionKind action,
+                        bool wasComposing) {
+        repeatSuppressor_.recordPress(key, action, wasComposing, composing());
+    }
+
+    void keyReleased(KeyIdentity key) { repeatSuppressor_.keyReleased(key); }
+
     void setDictionaryMode(ConfigDictionaryMode mode) {
         if (mode == dictionaryMode_) {
             return;
@@ -324,6 +342,7 @@ private:
         auxiliary_.clear();
         selectedText_.reset();
         pendingShift_ = 0;
+        repeatSuppressor_.reset();
         inputContext_->inputPanel().reset();
         updateUI();
     }
@@ -436,6 +455,7 @@ private:
     std::string auxiliary_;
     std::optional<std::string> selectedText_;
     int pendingShift_ = 0;
+    RepeatSuppressor repeatSuppressor_;
     std::optional<std::uint64_t> userDictionaryGeneration_;
 };
 
@@ -458,7 +478,10 @@ void XnheimeCandidateWord::select(fcitx::InputContext *inputContext) const {
 }
 
 XnheimeEngine::XnheimeEngine(fcitx::Instance *instance)
-    : instance_(instance), userDictionary_(empty_user_dictionary()),
+    : instance_(instance),
+      userDictionaryDirectory_(
+          static_cast<std::string>(user_dictionary_directory())),
+      userDictionary_(empty_user_dictionary()),
       factory_([this](fcitx::InputContext &inputContext) {
           return new XnheimeState(this, &inputContext);
       }) {
@@ -477,11 +500,10 @@ XnheimeEngine::clipboardText(const fcitx::InputContext *inputContext) {
 }
 
 void XnheimeEngine::refreshUserDictionary() {
-    const auto directory = static_cast<std::string>(user_dictionary_directory());
-    if (directory.empty()) {
+    if (userDictionaryDirectory_.empty()) {
         return;
     }
-    const auto revision = user_dictionary_revision(directory);
+    const auto revision = user_dictionary_revision(userDictionaryDirectory_);
     if (userDictionaryRevision_ == revision) {
         return;
     }
@@ -489,15 +511,15 @@ void XnheimeEngine::refreshUserDictionary() {
     // reparsed on every composition until it changes again.
     userDictionaryRevision_ = revision;
     try {
-        userDictionary_ = load_user_dictionary(directory);
+        userDictionary_ = load_user_dictionary(userDictionaryDirectory_);
         ++userDictionaryGeneration_;
         FCITX_LOGC(xnheime_log, Info)
             << "Loaded " << userDictionary_->entry_count()
-            << " user dictionary entries from " << directory;
+            << " user dictionary entries from " << userDictionaryDirectory_;
     } catch (const std::exception &error) {
         FCITX_LOGC(xnheime_log, Warn)
-            << "Failed to load user dictionary from " << directory << ": "
-            << error.what();
+            << "Failed to load user dictionary from "
+            << userDictionaryDirectory_ << ": " << error.what();
     }
 }
 
@@ -506,16 +528,25 @@ void XnheimeEngine::keyEvent(const fcitx::InputMethodEntry &,
     auto *state = event.inputContext()->propertyFor(&factory_);
     const auto &rawKey = event.rawKey();
     const auto rawSym = rawKey.sym();
+    const KeyIdentity keyId{rawKey.code(), static_cast<uint32_t>(rawSym)};
     const bool shiftKey = rawSym == FcitxKey_Shift_L || rawSym == FcitxKey_Shift_R;
     const bool shortcut = isApplicationShortcut(rawKey.states());
     if (event.isRelease()) {
+        state->keyReleased(keyId);
         if (shiftKey && state->shiftReleased(rawSym)) {
             event.filterAndAccept();
         }
         return;
     }
+    const bool repeat =
+        rawKey.states().test(fcitx::KeyState::Repeat) ||
+        event.origKey().states().test(fcitx::KeyState::Repeat);
     if (shiftKey) {
-        state->shiftPressed(rawSym, shortcut);
+        if (repeat) {
+            state->cancelPendingShift();
+        } else {
+            state->shiftPressed(rawSym, shortcut);
+        }
         return;
     }
     state->cancelPendingShift();
@@ -523,20 +554,32 @@ void XnheimeEngine::keyEvent(const fcitx::InputMethodEntry &,
     if (rawKey.isModifier()) {
         return;
     }
+    if (state->shouldIgnoreRepeat(keyId, repeat, shortcut)) {
+        event.filterAndAccept();
+        return;
+    }
 
     const auto key = event.key();
+    const bool wasComposing = state->composing();
     KeyModifiers modifiers;
     modifiers.shift = rawKey.states().test(fcitx::KeyState::Shift);
     modifiers.capsLock = rawKey.states().test(fcitx::KeyState::CapsLock);
     modifiers.applicationShortcut = shortcut;
+    modifiers.repeat = repeat;
     const auto action =
         keyAction(specialKey(key), fcitx::Key::keySymToUTF8(key.sym()),
-                  modifiers, state->composing(), state->candidateCount());
+                  modifiers, wasComposing, state->candidateCount());
     if (action.kind == KeyActionKind::PassThrough) {
+        if (!repeat) {
+            state->recordKeyPress(keyId, action.kind, wasComposing);
+        }
         return;
     }
     if (!state->handle(action)) {
         return;
+    }
+    if (!repeat) {
+        state->recordKeyPress(keyId, action.kind, wasComposing);
     }
     if (action.kind != KeyActionKind::CommitAndPassThrough) {
         event.filterAndAccept();
@@ -550,7 +593,7 @@ void XnheimeEngine::reset(const fcitx::InputMethodEntry &,
 
 void XnheimeEngine::deactivate(const fcitx::InputMethodEntry &,
                                fcitx::InputContextEvent &event) {
-    event.inputContext()->propertyFor(&factory_)->clear();
+    event.inputContext()->propertyFor(&factory_)->deactivate();
 }
 
 void XnheimeEngine::reloadConfig() {

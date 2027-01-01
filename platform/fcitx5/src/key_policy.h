@@ -2,6 +2,7 @@
 #define FCITX5_XNHEIME_KEY_POLICY_H
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -65,6 +66,73 @@ struct KeyModifiers {
     bool capsLock = false;
     // Ctrl, Alt, Super and the like: the key is meant for the application.
     bool applicationShortcut = false;
+    bool repeat = false;
+};
+
+struct KeyIdentity {
+    int code = 0;
+    uint32_t sym = 0;
+
+    bool matches(const KeyIdentity &other) const {
+        if (code != 0 && other.code != 0) {
+            return code == other.code;
+        }
+        return sym != 0 && sym == other.sym;
+    }
+};
+
+// Navigation, deletion and pass-through keys remain repeatable when held down.
+// Typing, candidate selection, commit and cancel actions do not: repeating them
+// under system lag would flood the buffer or trigger four-key auto-commits.
+inline bool actionAllowsRepeat(KeyActionKind kind) {
+    switch (kind) {
+    case KeyActionKind::PassThrough:
+    case KeyActionKind::DeleteBackward:
+    case KeyActionKind::MoveCandidate:
+    case KeyActionKind::CommitAndPassThrough:
+    case KeyActionKind::Ignore:
+        return true;
+    case KeyActionKind::InputText:
+    case KeyActionKind::InsertDirect:
+    case KeyActionKind::EnterInline:
+    case KeyActionKind::Commit:
+    case KeyActionKind::CommitCode:
+    case KeyActionKind::Cancel:
+        return false;
+    }
+    return false;
+}
+
+// Tracks a held key whose initial press participated in composition, so its
+// auto-repeats stay swallowed even after the press transitioned back to idle
+// (for example, Return committing code or Space/digits selecting a candidate).
+class RepeatSuppressor {
+public:
+    bool shouldIgnore(KeyIdentity key, bool repeat,
+                      bool applicationShortcut) const {
+        return repeat && !applicationShortcut && suppressed_ &&
+               suppressed_->matches(key);
+    }
+
+    void recordPress(KeyIdentity key, KeyActionKind action, bool wasComposing,
+                     bool isComposing) {
+        if ((wasComposing || isComposing) && !actionAllowsRepeat(action)) {
+            suppressed_ = key;
+        } else {
+            suppressed_.reset();
+        }
+    }
+
+    void keyReleased(KeyIdentity key) {
+        if (suppressed_ && suppressed_->matches(key)) {
+            suppressed_.reset();
+        }
+    }
+
+    void reset() { suppressed_.reset(); }
+
+private:
+    std::optional<KeyIdentity> suppressed_;
 };
 
 // Letters typed with Caps Lock on are written as they are, like Shift+letter.
@@ -82,9 +150,9 @@ inline std::string capsLockLetter(const std::string &letter, bool shift) {
     return letter;
 }
 
-inline KeyAction keyAction(SpecialKey key, std::string text,
-                           KeyModifiers modifiers, bool composing,
-                           uint32_t candidateCount) {
+inline KeyAction resolveKeyAction(SpecialKey key, std::string text,
+                                  KeyModifiers modifiers, bool composing,
+                                  uint32_t candidateCount) {
     if (modifiers.applicationShortcut) {
         // Finish the composition first, so the shortcut acts on the text the
         // user sees instead of leaving stale marked text behind.
@@ -157,6 +225,20 @@ inline KeyAction keyAction(SpecialKey key, std::string text,
                 std::move(text)};
     }
     return {KeyActionKind::InputText, std::move(text)};
+}
+
+inline KeyAction keyAction(SpecialKey key, std::string text,
+                           KeyModifiers modifiers, bool composing,
+                           uint32_t candidateCount) {
+    auto action = resolveKeyAction(key, std::move(text), modifiers, composing,
+                                   candidateCount);
+    if (modifiers.repeat && !actionAllowsRepeat(action.kind) &&
+        (composing ||
+         (action.kind == KeyActionKind::InputText &&
+          (isAsciiLetter(action.text) || action.text == ";")))) {
+        return {KeyActionKind::Ignore};
+    }
+    return action;
 }
 
 } // namespace xnheime

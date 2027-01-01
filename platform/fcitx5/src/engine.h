@@ -61,6 +61,7 @@ public:
 private:
     fcitx::Instance *instance_;
     XnheimeConfig config_;
+    std::string userDictionaryDirectory_;
     rust::Box<SharedUserDictionary> userDictionary_;
     std::optional<std::uint64_t> userDictionaryRevision_;
     std::uint64_t userDictionaryGeneration_ = 0;

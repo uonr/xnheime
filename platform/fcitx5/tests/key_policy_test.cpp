@@ -1,29 +1,38 @@
 #include "key_policy.h"
 
 using xnheime::KeyActionKind;
+using xnheime::KeyIdentity;
 using xnheime::KeyModifiers;
+using xnheime::RepeatSuppressor;
 using xnheime::SpecialKey;
 
 namespace {
 
-KeyModifiers plain() { return {}; }
-
-KeyModifiers shift() {
+KeyModifiers plain(bool repeat = false) {
     KeyModifiers modifiers;
-    modifiers.shift = true;
+    modifiers.repeat = repeat;
     return modifiers;
 }
 
-KeyModifiers capsLock(bool withShift = false) {
+KeyModifiers shift(bool repeat = false) {
+    KeyModifiers modifiers;
+    modifiers.shift = true;
+    modifiers.repeat = repeat;
+    return modifiers;
+}
+
+KeyModifiers capsLock(bool withShift = false, bool repeat = false) {
     KeyModifiers modifiers;
     modifiers.capsLock = true;
     modifiers.shift = withShift;
+    modifiers.repeat = repeat;
     return modifiers;
 }
 
-KeyModifiers shortcut() {
+KeyModifiers shortcut(bool repeat = false) {
     KeyModifiers modifiers;
     modifiers.applicationShortcut = true;
+    modifiers.repeat = repeat;
     return modifiers;
 }
 
@@ -139,6 +148,93 @@ int main() {
         xnheime::keyAction(SpecialKey::Backspace, "\b", plain(), false, 0).kind !=
             KeyActionKind::PassThrough) {
         return 19;
+    }
+
+    // Auto-repeated composition keys are swallowed so high-load key repeat
+    // bursts cannot flood preedit or trigger four-key auto-commits.
+    if (xnheime::keyAction(SpecialKey::None, "u", plain(true), true, 3).kind !=
+            KeyActionKind::Ignore ||
+        xnheime::keyAction(SpecialKey::None, "u", plain(true), false, 0).kind !=
+            KeyActionKind::Ignore ||
+        xnheime::keyAction(SpecialKey::None, ";", plain(true), false, 0).kind !=
+            KeyActionKind::Ignore ||
+        xnheime::keyAction(SpecialKey::None, " ", plain(true), true, 3).kind !=
+            KeyActionKind::Ignore ||
+        xnheime::keyAction(SpecialKey::Return, "", plain(true), true, 3).kind !=
+            KeyActionKind::Ignore ||
+        xnheime::keyAction(SpecialKey::Escape, "", plain(true), true, 3).kind !=
+            KeyActionKind::Ignore ||
+        xnheime::keyAction(SpecialKey::None, "A", shift(true), true, 3).kind !=
+            KeyActionKind::Ignore) {
+        return 20;
+    }
+
+    // Deletion, candidate navigation, shortcuts, and idle non-code keys stay
+    // repeatable when held down intentionally.
+    if (xnheime::keyAction(SpecialKey::Backspace, "\b", plain(true), true, 3)
+                .kind != KeyActionKind::DeleteBackward ||
+        xnheime::keyAction(SpecialKey::Backspace, "\b", plain(true), false, 0)
+                .kind != KeyActionKind::PassThrough ||
+        xnheime::keyAction(SpecialKey::Down, "", plain(true), true, 10).kind !=
+            KeyActionKind::MoveCandidate ||
+        xnheime::keyAction(SpecialKey::None, "=", plain(true), true, 10).kind !=
+            KeyActionKind::MoveCandidate ||
+        xnheime::keyAction(SpecialKey::Return, "", plain(true), false, 0)
+                .kind != KeyActionKind::PassThrough ||
+        xnheime::keyAction(SpecialKey::None, " ", plain(true), false, 0).kind !=
+            KeyActionKind::InputText ||
+        xnheime::keyAction(SpecialKey::None, "A", shift(true), false, 0).kind !=
+            KeyActionKind::InsertDirect ||
+        xnheime::keyAction(SpecialKey::None, "a", capsLock(false, true), false,
+                           0)
+                .kind != KeyActionKind::InsertDirect ||
+        xnheime::keyAction(SpecialKey::None, "z", shortcut(true), false, 0)
+                .kind != KeyActionKind::PassThrough) {
+        return 21;
+    }
+
+    // A commit/cancel press that ended a composition keeps suppressing its own
+    // repeats until released, so Return/Space/digits cannot leak into the app.
+    RepeatSuppressor suppressor;
+    const KeyIdentity uKey{30, 'u'};
+    const KeyIdentity spaceKey{65, ' '};
+    const KeyIdentity returnKey{36, '\r'};
+    suppressor.recordPress(uKey, KeyActionKind::InputText, false, true);
+    if (!suppressor.shouldIgnore(uKey, true, false) ||
+        suppressor.shouldIgnore(uKey, false, false) ||
+        suppressor.shouldIgnore(uKey, true, true)) {
+        return 22;
+    }
+    // Pressing Space to commit replaces the tracked key; releasing the earlier
+    // 'u' key during rollover does not clear suppression for Space.
+    suppressor.recordPress(spaceKey, KeyActionKind::InputText, true, false);
+    suppressor.keyReleased(uKey);
+    if (!suppressor.shouldIgnore(spaceKey, true, false)) {
+        return 23;
+    }
+    suppressor.keyReleased(spaceKey);
+    if (suppressor.shouldIgnore(spaceKey, true, false)) {
+        return 24;
+    }
+    // Return committing code suppresses Return repeats even after going idle,
+    // while Return pressed from idle stays repeatable.
+    suppressor.recordPress(returnKey, KeyActionKind::CommitCode, true, false);
+    if (!suppressor.shouldIgnore(returnKey, true, false)) {
+        return 25;
+    }
+    suppressor.recordPress(returnKey, KeyActionKind::PassThrough, false, false);
+    if (suppressor.shouldIgnore(returnKey, true, false)) {
+        return 26;
+    }
+    // Hardware keycode matches even if Shift changed the keysym mid-hold.
+    suppressor.recordPress(KeyIdentity{38, 'A'}, KeyActionKind::EnterInline,
+                           true, true);
+    if (!suppressor.shouldIgnore(KeyIdentity{38, 'a'}, true, false)) {
+        return 27;
+    }
+    suppressor.reset();
+    if (suppressor.shouldIgnore(KeyIdentity{38, 'a'}, true, false)) {
+        return 28;
     }
     return 0;
 }
